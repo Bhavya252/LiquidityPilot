@@ -1,4 +1,5 @@
 import WebSocket from "ws";
+import { calculateSpread } from "./spread-calculator.js";
 
 interface BookTicker {
   u: number;
@@ -25,10 +26,7 @@ const BINANCE_URL =
 
   const bidPrice = Number(bookTicker.b);
   const askPrice = Number(bookTicker.a);
-
-  const spread = Number((askPrice - bidPrice).toFixed(8));
-
-  const midPrice = Number(((askPrice + bidPrice) / 2).toFixed(8));
+    const { spread, midPrice } = calculateSpread({ askPrice, bidPrice });
 
   console.log({
     symbol: bookTicker.s,
