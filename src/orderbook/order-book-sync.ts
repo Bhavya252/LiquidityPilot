@@ -21,9 +21,11 @@ import {
 interface OrderBookSyncOptions {
     maxSnapshotAttempts?: number;
     retryDelayMs?: number;
+    maxReconnectAttempts?: number;
+    reconnectDelayMs?: number;
+    maxReconnectDelayMs?: number;
 }
 
-// Validate one bid/ask price level.
 function isValidPriceLevel(level: unknown): boolean {
     if (!Array.isArray(level) || level.length !== 2) {
         return false;
@@ -51,7 +53,6 @@ function isValidPriceLevel(level: unknown): boolean {
     );
 }
 
-// Validate the complete incoming Binance depth event.
 function isValidDepthEvent(
     value: unknown
 ): value is BinanceDepthEvent {
@@ -65,13 +66,8 @@ function isValidDepthEvent(
 
     const event = value as Record<string, unknown>;
 
-    if (event.e !== "depthUpdate") {
-        return false;
-    }
-
-    if (event.s !== "BTCUSDT") {
-        return false;
-    }
+    if (event.e !== "depthUpdate") return false;
+    if (event.s !== "BTCUSDT") return false;
 
     if (
         typeof event.E !== "number" ||
@@ -97,20 +93,12 @@ function isValidDepthEvent(
         return false;
     }
 
-    if (
-        !Array.isArray(event.b) ||
-        !Array.isArray(event.a)
-    ) {
+    if (!Array.isArray(event.b) || !Array.isArray(event.a)) {
         return false;
     }
 
-    if (!event.b.every(isValidPriceLevel)) {
-        return false;
-    }
-
-    if (!event.a.every(isValidPriceLevel)) {
-        return false;
-    }
+    if (!event.b.every(isValidPriceLevel)) return false;
+    if (!event.a.every(isValidPriceLevel)) return false;
 
     return true;
 }
@@ -131,8 +119,17 @@ export class OrderBookSync {
     private eventWaiter: (() => void) | null = null;
 
     private readonly maxSnapshotAttempts: number;
-
     private readonly retryDelayMs: number;
+
+    private readonly maxReconnectAttempts: number;
+    private readonly reconnectDelayMs: number;
+    private readonly maxReconnectDelayMs: number;
+
+    private reconnectAttempts = 0;
+
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    private stopped = false;
 
     constructor(
         processor: OrderBookProcessor,
@@ -142,12 +139,40 @@ export class OrderBookSync {
 
         this.maxSnapshotAttempts = options.maxSnapshotAttempts ?? 5;
         this.retryDelayMs = options.retryDelayMs ?? 1000;
+
+        this.maxReconnectAttempts = options.maxReconnectAttempts ?? 10;
+        this.reconnectDelayMs = options.reconnectDelayMs ?? 1000;
+        this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30000;
     }
 
     async start(): Promise<void> {
-        this.ws = connectToBinanceDepth();
+        if (this.stopped) {
+            throw new Error("OrderBookSync has been stopped");
+        }
 
-        this.ws.on("message", (data) => {
+        this.connectWebSocket();
+
+        console.log("Starting order book synchronization...");
+
+        await this.synchronizeUntilReady();
+    }
+
+    // Create a WebSocket connection and register its listeners.
+    private connectWebSocket(): void {
+        if (this.stopped || this.ws !== null) {
+            return;
+        }
+
+        const socket = connectToBinanceDepth();
+
+        this.ws = socket;
+
+        socket.on("message", (data) => {
+            // Ignore messages from an old connection.
+            if (this.ws !== socket || this.stopped) {
+                return;
+            }
+
             try {
                 const parsedMessage: unknown = JSON.parse(
                     data.toString()
@@ -163,13 +188,150 @@ export class OrderBookSync {
 
                 this.handleDepthEvent(parsedMessage);
             } catch (error) {
-                console.error("Unable to parse depth message:", error);
+                console.error(
+                    "Unable to parse depth message:",
+                    error
+                );
             }
         });
 
-        console.log("Starting order book synchronization...");
+        socket.on("close", () => {
+            if (this.ws !== socket) {
+                return;
+            }
 
-        await this.synchronizeUntilReady();
+            console.warn("Binance WebSocket disconnected.");
+
+            this.handleDisconnect(socket);
+        });
+
+        socket.on("error", (error: Error) => {
+            if (this.ws !== socket) {
+                return;
+            }
+
+            console.error("Binance WebSocket error:", error.message);
+
+            this.handleDisconnect(socket);
+
+            // Ask the failed socket to close.
+            socket.close();
+        });
+
+        console.log("WebSocket connection created.");
+    }
+
+    // Mark the book as unreliable and schedule reconnection.
+    private handleDisconnect(
+        socket: ReturnType<typeof connectToBinanceDepth>
+    ): void {
+        if (this.ws !== socket || this.stopped) {
+            return;
+        }
+
+        this.ws = null;
+
+        this.isSynchronized = false;
+
+        // Events from the disconnected stream must not be reused.
+        this.eventBuffer = [];
+
+        // Wake an existing synchronization loop if it is waiting.
+        this.notifyEventArrival();
+
+        this.scheduleReconnect();
+    }
+
+    // Calculate an increasing reconnect delay.
+    private getReconnectDelay(): number {
+        const exponentialDelay =
+            this.reconnectDelayMs *
+            2 ** (this.reconnectAttempts - 1);
+
+        return Math.min(
+            exponentialDelay,
+            this.maxReconnectDelayMs
+        );
+    }
+
+    // Schedule only one reconnection attempt at a time.
+    private scheduleReconnect(): void {
+        if (
+            this.stopped ||
+            this.reconnectTimer !== null
+        ) {
+            return;
+        }
+
+        if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+            console.error(
+                "Maximum WebSocket reconnection attempts reached."
+            );
+            return;
+        }
+
+        this.reconnectAttempts++;
+
+        const delay = this.getReconnectDelay();
+
+        console.log(
+            `Reconnecting in ${delay}ms. Attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts}`
+        );
+
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+
+            if (this.stopped) {
+                return;
+            }
+
+            try {
+                this.connectWebSocket();
+
+                // Start synchronization using the new stream.
+                void this.synchronizeUntilReady().catch(
+                    (error: unknown) => {
+                        console.error(
+                            "Resynchronization after reconnect failed:",
+                            error
+                        );
+                    }
+                );
+            } catch (error) {
+                console.error(
+                    "Unable to create WebSocket connection:",
+                    error
+                );
+
+                this.scheduleReconnect();
+            }
+        }, delay);
+    }
+
+    // Explicitly stop the stream and cancel pending reconnections.
+    stop(): void {
+        this.stopped = true;
+
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+
+        const socket = this.ws;
+
+        this.ws = null;
+
+        if (socket) {
+            socket.removeAllListeners();
+            socket.close();
+        }
+
+        this.isSynchronized = false;
+        this.eventBuffer = [];
+
+        this.notifyEventArrival();
+
+        console.log("OrderBookSync stopped.");
     }
 
     private handleDepthEvent(event: BinanceDepthEvent): void {
@@ -185,15 +347,16 @@ export class OrderBookSync {
             console.warn("Update gap detected. Resynchronizing...");
 
             this.isSynchronized = false;
-
             this.eventBuffer.push(event);
 
-            void this.synchronizeUntilReady().catch((error: unknown) => {
-                console.error(
-                    "Background resynchronization failed:",
-                    error
-                );
-            });
+            void this.synchronizeUntilReady().catch(
+                (error: unknown) => {
+                    console.error(
+                        "Background resynchronization failed:",
+                        error
+                    );
+                }
+            );
         }
     }
 
@@ -206,7 +369,10 @@ export class OrderBookSync {
     }
 
     private waitForNextEvent(): Promise<void> {
-        if (this.eventBuffer.length > 0) {
+        if (
+            this.eventBuffer.length > 0 ||
+            this.stopped
+        ) {
             return Promise.resolve();
         }
 
@@ -229,7 +395,6 @@ export class OrderBookSync {
 
     private initializeSnapshot(snapshot: OrderBookSnapshot): void {
         this.processor.initializeFromSnapshot(snapshot);
-
         this.lastUpdateId = snapshot.lastUpdateId;
     }
 
@@ -287,20 +452,28 @@ export class OrderBookSync {
     }
 
     private async synchronizeUntilReady(): Promise<void> {
-        if (this.resyncInProgress) {
+        if (
+            this.resyncInProgress ||
+            this.stopped
+        ) {
             return;
         }
 
         this.resyncInProgress = true;
 
         try {
-            while (!this.isSynchronized) {
+            while (!this.isSynchronized && !this.stopped) {
                 await this.waitForNextEvent();
+
+                if (this.stopped) {
+                    return;
+                }
 
                 let attempts = 0;
 
                 while (
                     !this.isSynchronized &&
+                    !this.stopped &&
                     attempts < this.maxSnapshotAttempts
                 ) {
                     attempts++;
@@ -321,6 +494,10 @@ export class OrderBookSync {
 
                         await this.delay();
                         continue;
+                    }
+
+                    if (this.stopped) {
+                        return;
                     }
 
                     if (this.eventBuffer.length === 0) {
@@ -405,6 +582,7 @@ export class OrderBookSync {
                     }
 
                     this.isSynchronized = true;
+                    this.reconnectAttempts = 0;
 
                     console.log("Order book synchronized successfully!");
                     console.log("Latest update ID:", this.lastUpdateId);
@@ -412,6 +590,7 @@ export class OrderBookSync {
 
                 if (
                     !this.isSynchronized &&
+                    !this.stopped &&
                     attempts >= this.maxSnapshotAttempts
                 ) {
                     throw new Error(
