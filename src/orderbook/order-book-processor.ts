@@ -1,4 +1,4 @@
-import type { PriceLevel } from "./type.js";
+import type { PriceLevel ,OrderBookSnapshot } from "./type.js";
 
 export class OrderBookProcessor {
     private bids: Map<number, number> = new Map();
@@ -161,4 +161,33 @@ export class OrderBookProcessor {
 
     return result;
     }
+
+    
+initializeFromSnapshot(snapshot: OrderBookSnapshot): void {
+    const newBids = new Map<number, number>();
+    const newAsks = new Map<number, number>();
+
+    // Validate and prepare bids
+    for (const level of snapshot.bids) {
+        this.validatePriceLevel(level.price, level.quantity);
+
+        if (level.quantity > 0) {
+            newBids.set(level.price, level.quantity);
+        }
+    }
+
+    // Validate and prepare asks
+    for (const level of snapshot.asks) {
+        this.validatePriceLevel(level.price, level.quantity);
+
+        if (level.quantity > 0) {
+            newAsks.set(level.price, level.quantity);
+        }
+    }
+
+    // Replace existing order book only after validation succeeds
+    this.bids = newBids;
+    this.asks = newAsks;
+}
+
 }

@@ -394,3 +394,84 @@ describe("Cumulative Depth", () => {
     });
 });
 
+
+describe("Snapshot Initialization", () => {
+    it("should load bids and asks from a snapshot", () => {
+        const processor = new OrderBookProcessor();
+
+        processor.initializeFromSnapshot({
+            lastUpdateId: 100,
+            bids: [
+                { price: 100, quantity: 2 },
+                { price: 99, quantity: 3 },
+            ],
+            asks: [
+                { price: 101, quantity: 1 },
+                { price: 102, quantity: 4 },
+            ],
+        });
+
+        expect(processor.getSortedBids()).toEqual([
+            { price: 100, quantity: 2 },
+            { price: 99, quantity: 3 },
+        ]);
+
+        expect(processor.getSortedAsks()).toEqual([
+            { price: 101, quantity: 1 },
+            { price: 102, quantity: 4 },
+        ]);
+    });
+
+    it("should replace existing order book data with snapshot data", () => {
+        const processor = new OrderBookProcessor();
+
+        processor.updateBid(95, 5);
+        processor.updateAsk(105, 3);
+
+        processor.initializeFromSnapshot({
+            lastUpdateId: 200,
+            bids: [
+                { price: 100, quantity: 2 },
+            ],
+            asks: [
+                { price: 101, quantity: 1 },
+            ],
+        });
+
+        expect(processor.getSortedBids()).toEqual([
+            { price: 100, quantity: 2 },
+        ]);
+
+        expect(processor.getSortedAsks()).toEqual([
+            { price: 101, quantity: 1 },
+        ]);
+    });
+
+    it("should preserve existing order book when snapshot contains invalid data", () => {
+        const processor = new OrderBookProcessor();
+
+        processor.updateBid(95, 5);
+        processor.updateAsk(105, 3);
+
+        expect(() => {
+            processor.initializeFromSnapshot({
+                lastUpdateId: 300,
+                bids: [
+                    { price: 100, quantity: 2 },
+                ],
+                asks: [
+                    { price: -101, quantity: 1 },
+                ],
+            });
+        }).toThrow();
+
+        expect(processor.getSortedBids()).toEqual([
+            { price: 95, quantity: 5 },
+        ]);
+
+        expect(processor.getSortedAsks()).toEqual([
+            { price: 105, quantity: 3 },
+        ]);
+    });
+});
+
