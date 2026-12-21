@@ -1,6 +1,7 @@
 
 import WebSocket from "ws";
 
+
 const BINANCE_URL =
   "wss://stream.binance.com:9443/ws/btcusdt@trade";
 
