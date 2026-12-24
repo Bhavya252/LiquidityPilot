@@ -13,8 +13,18 @@ export class StrategyExecutionCoordinator {
     constructor(
         private readonly strategy: MarketMakingStrategy,
         private readonly orderManager: VirtualOrderManager,
-        private readonly executionEngine: VirtualExecutionEngine
-    ) {}
+        private readonly executionEngine: VirtualExecutionEngine,
+        private readonly minimumPriceChange: number = 0.5
+    ) {
+        if (
+            !Number.isFinite(minimumPriceChange) ||
+            minimumPriceChange < 0
+        ) {
+            throw new Error(
+                "Minimum price change must be a non-negative finite number."
+            );
+        }
+    }
 
     updateQuotes(
         midPrice: number,
@@ -76,16 +86,28 @@ export class StrategyExecutionCoordinator {
                     )
             );
 
-        // Keep an existing order if its quote is still valid.
         const existingOrder = activeOrders[0];
 
+        // Check whether exactly one active order already exists.
         if (
-        activeOrders.length === 1 &&
-        existingOrder !== undefined &&
-        existingOrder.price === price &&
-        existingOrder.quantity === quantity
+            activeOrders.length === 1 &&
+            existingOrder !== undefined
         ) {
-        return existingOrder;
+            const priceDifference = Math.abs(
+                existingOrder.price - price
+            );
+
+            const quantityUnchanged =
+                existingOrder.quantity === quantity;
+
+            // Keep the existing order if the price movement
+            // is smaller than our configured threshold.
+            if (
+                priceDifference < this.minimumPriceChange &&
+                quantityUnchanged
+            ) {
+                return existingOrder;
+            }
         }
 
         // Cancel outdated or duplicate active orders.

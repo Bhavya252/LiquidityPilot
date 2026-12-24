@@ -19,9 +19,10 @@ describe("StrategyExecutionCoordinator", () => {
     let orderManager: VirtualOrderManager;
     let executionEngine: VirtualExecutionEngine;
     let coordinator: StrategyExecutionCoordinator;
+    let strategyConfig: StrategyConfig;
 
     beforeEach(() => {
-        const strategyConfig: StrategyConfig = {
+        strategyConfig = {
             targetSpreadBps: 20,
             quoteQuantity: 0.001,
             tickSize: 0.01
@@ -78,7 +79,7 @@ describe("StrategyExecutionCoordinator", () => {
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 
-    it("should cancel and replace orders when the quote changes", () => {
+    it("should cancel and replace orders when the quote changes beyond the threshold", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
 
         const second = coordinator.updateQuotes(101000, 0.05);
@@ -98,6 +99,105 @@ describe("StrategyExecutionCoordinator", () => {
         expect(second.sellOrder.price).toBe(101101);
 
         expect(coordinator.getAllOrders()).toHaveLength(4);
+    });
+
+    it("should retain existing orders when price changes are below the threshold", () => {
+        const first = coordinator.updateQuotes(100000, 0.05);
+
+        // Both calculated price changes are below $0.50.
+        const second = coordinator.updateQuotes(100000.25, 0.05);
+
+        expect(second.buyOrder.id).toBe(first.buyOrder.id);
+        expect(second.sellOrder.id).toBe(first.sellOrder.id);
+
+        expect(coordinator.getAllOrders()).toHaveLength(2);
+
+        expect(second.buyOrder.status).toBe("OPEN");
+        expect(second.sellOrder.status).toBe("OPEN");
+    });
+
+    it("should replace orders when the price change reaches the threshold", () => {
+        const first = coordinator.updateQuotes(100000, 0.05);
+
+        // The calculated BUY price changes by exactly $0.50.
+        const second = coordinator.updateQuotes(100000.51, 0.05);
+
+        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
+
+        expect(
+            orderManager.getOrder(first.buyOrder.id)?.status
+        ).toBe("CANCELLED");
+    });
+
+    it("should replace orders when the quantity changes even if price change is below threshold", () => {
+        const first = coordinator.updateQuotes(100000, 0.05);
+
+        // Change the quantity used by the strategy.
+        strategyConfig.quoteQuantity = 0.002;
+
+        // The price changes remain below the threshold.
+        const second = coordinator.updateQuotes(100000.25, 0.05);
+
+        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
+        expect(second.sellOrder.id).not.toBe(first.sellOrder.id);
+
+        expect(second.buyOrder.quantity).toBe(0.002);
+        expect(second.sellOrder.quantity).toBe(0.002);
+    });
+
+    it("should cancel duplicate active orders and create one replacement", () => {
+        const first = coordinator.updateQuotes(100000, 0.05);
+
+        const duplicateBuy = orderManager.createOrder({
+            side: "BUY",
+            price: first.buyOrder.price,
+            quantity: first.buyOrder.quantity
+        });
+
+        const second = coordinator.updateQuotes(100000, 0.05);
+
+        expect(
+            orderManager.getOrder(first.buyOrder.id)?.status
+        ).toBe("CANCELLED");
+
+        expect(
+            orderManager.getOrder(duplicateBuy.id)?.status
+        ).toBe("CANCELLED");
+
+        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
+
+        expect(
+            coordinator.getAllOrders().filter(
+                (order) =>
+                    order.side === "BUY" &&
+                    (
+                        order.status === "OPEN" ||
+                        order.status === "PARTIALLY_FILLED"
+                    )
+            )
+        ).toHaveLength(1);
+    });
+
+    it("should reject a negative minimum price change", () => {
+        const strategy = new MarketMakingStrategy(
+            strategyConfig,
+            {
+                targetInventory: 0.05,
+                maxInventoryDeviation: 0.10,
+                maxInventorySkewBps: 10
+            }
+        );
+
+        expect(() => {
+            new StrategyExecutionCoordinator(
+                strategy,
+                orderManager,
+                executionEngine,
+                -0.5
+            );
+        }).toThrow(
+            "Minimum price change must be a non-negative finite number."
+        );
     });
 
     it("should process market trades and update order state", () => {
@@ -144,3 +244,4 @@ describe("StrategyExecutionCoordinator", () => {
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 });
+
