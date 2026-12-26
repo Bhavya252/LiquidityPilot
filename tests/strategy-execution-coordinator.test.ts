@@ -13,7 +13,20 @@ import type {
     InventoryConfig
 } from "../src/strategy/types.js";
 
-import type { MarketTrade } from "../src/execution/order-types.js";
+import type {
+    MarketTrade,
+    VirtualOrder
+} from "../src/execution/order-types.js";
+
+// These original tests run without risk controls.
+// This helper makes their expectation explicit to TypeScript.
+function requireOrder(order: VirtualOrder | null): VirtualOrder {
+    if (order === null) {
+        throw new Error("Expected an order, but no order was returned.");
+    }
+
+    return order;
+}
 
 describe("StrategyExecutionCoordinator", () => {
     let orderManager: VirtualOrderManager;
@@ -58,113 +71,134 @@ describe("StrategyExecutionCoordinator", () => {
     it("should create BUY and SELL orders from strategy quotes", () => {
         const result = coordinator.updateQuotes(100000, 0.05);
 
-        expect(result.buyOrder.side).toBe("BUY");
-        expect(result.buyOrder.price).toBe(99900);
-        expect(result.buyOrder.quantity).toBe(0.001);
+        const buyOrder = requireOrder(result.buyOrder);
+        const sellOrder = requireOrder(result.sellOrder);
 
-        expect(result.sellOrder.side).toBe("SELL");
-        expect(result.sellOrder.price).toBe(100100);
-        expect(result.sellOrder.quantity).toBe(0.001);
+        expect(buyOrder.side).toBe("BUY");
+        expect(buyOrder.price).toBe(99900);
+        expect(buyOrder.quantity).toBe(0.001);
+
+        expect(sellOrder.side).toBe("SELL");
+        expect(sellOrder.price).toBe(100100);
+        expect(sellOrder.quantity).toBe(0.001);
 
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 
     it("should not create duplicate orders when the quote is unchanged", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
-
         const second = coordinator.updateQuotes(100000, 0.05);
 
-        expect(second.buyOrder.id).toBe(first.buyOrder.id);
-        expect(second.sellOrder.id).toBe(first.sellOrder.id);
+        const firstBuy = requireOrder(first.buyOrder);
+        const firstSell = requireOrder(first.sellOrder);
+        const secondBuy = requireOrder(second.buyOrder);
+        const secondSell = requireOrder(second.sellOrder);
+
+        expect(secondBuy.id).toBe(firstBuy.id);
+        expect(secondSell.id).toBe(firstSell.id);
+
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 
     it("should cancel and replace orders when the quote changes beyond the threshold", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
-
         const second = coordinator.updateQuotes(101000, 0.05);
 
-        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
-        expect(second.sellOrder.id).not.toBe(first.sellOrder.id);
+        const firstBuy = requireOrder(first.buyOrder);
+        const firstSell = requireOrder(first.sellOrder);
+        const secondBuy = requireOrder(second.buyOrder);
+        const secondSell = requireOrder(second.sellOrder);
+
+        expect(secondBuy.id).not.toBe(firstBuy.id);
+        expect(secondSell.id).not.toBe(firstSell.id);
 
         expect(
-            orderManager.getOrder(first.buyOrder.id)?.status
+            orderManager.getOrder(firstBuy.id)?.status
         ).toBe("CANCELLED");
 
         expect(
-            orderManager.getOrder(first.sellOrder.id)?.status
+            orderManager.getOrder(firstSell.id)?.status
         ).toBe("CANCELLED");
 
-        expect(second.buyOrder.price).toBe(100899);
-        expect(second.sellOrder.price).toBe(101101);
+        expect(secondBuy.price).toBe(100899);
+        expect(secondSell.price).toBe(101101);
 
         expect(coordinator.getAllOrders()).toHaveLength(4);
     });
 
     it("should retain existing orders when price changes are below the threshold", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
-
-        // Both calculated price changes are below $0.50.
         const second = coordinator.updateQuotes(100000.25, 0.05);
 
-        expect(second.buyOrder.id).toBe(first.buyOrder.id);
-        expect(second.sellOrder.id).toBe(first.sellOrder.id);
+        const firstBuy = requireOrder(first.buyOrder);
+        const firstSell = requireOrder(first.sellOrder);
+        const secondBuy = requireOrder(second.buyOrder);
+        const secondSell = requireOrder(second.sellOrder);
+
+        expect(secondBuy.id).toBe(firstBuy.id);
+        expect(secondSell.id).toBe(firstSell.id);
 
         expect(coordinator.getAllOrders()).toHaveLength(2);
 
-        expect(second.buyOrder.status).toBe("OPEN");
-        expect(second.sellOrder.status).toBe("OPEN");
+        expect(secondBuy.status).toBe("OPEN");
+        expect(secondSell.status).toBe("OPEN");
     });
 
     it("should replace orders when the price change reaches the threshold", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
-
-        // The calculated BUY price changes by exactly $0.50.
         const second = coordinator.updateQuotes(100000.51, 0.05);
 
-        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
+        const firstBuy = requireOrder(first.buyOrder);
+        const secondBuy = requireOrder(second.buyOrder);
+
+        expect(secondBuy.id).not.toBe(firstBuy.id);
 
         expect(
-            orderManager.getOrder(first.buyOrder.id)?.status
+            orderManager.getOrder(firstBuy.id)?.status
         ).toBe("CANCELLED");
     });
 
     it("should replace orders when the quantity changes even if price change is below threshold", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
 
-        // Change the quantity used by the strategy.
         strategyConfig.quoteQuantity = 0.002;
 
-        // The price changes remain below the threshold.
         const second = coordinator.updateQuotes(100000.25, 0.05);
 
-        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
-        expect(second.sellOrder.id).not.toBe(first.sellOrder.id);
+        const firstBuy = requireOrder(first.buyOrder);
+        const firstSell = requireOrder(first.sellOrder);
+        const secondBuy = requireOrder(second.buyOrder);
+        const secondSell = requireOrder(second.sellOrder);
 
-        expect(second.buyOrder.quantity).toBe(0.002);
-        expect(second.sellOrder.quantity).toBe(0.002);
+        expect(secondBuy.id).not.toBe(firstBuy.id);
+        expect(secondSell.id).not.toBe(firstSell.id);
+
+        expect(secondBuy.quantity).toBe(0.002);
+        expect(secondSell.quantity).toBe(0.002);
     });
 
     it("should cancel duplicate active orders and create one replacement", () => {
         const first = coordinator.updateQuotes(100000, 0.05);
+        const firstBuy = requireOrder(first.buyOrder);
 
         const duplicateBuy = orderManager.createOrder({
             side: "BUY",
-            price: first.buyOrder.price,
-            quantity: first.buyOrder.quantity
+            price: firstBuy.price,
+            quantity: firstBuy.quantity
         });
 
         const second = coordinator.updateQuotes(100000, 0.05);
+        const secondBuy = requireOrder(second.buyOrder);
 
         expect(
-            orderManager.getOrder(first.buyOrder.id)?.status
+            orderManager.getOrder(firstBuy.id)?.status
         ).toBe("CANCELLED");
 
         expect(
             orderManager.getOrder(duplicateBuy.id)?.status
         ).toBe("CANCELLED");
 
-        expect(second.buyOrder.id).not.toBe(first.buyOrder.id);
+        expect(secondBuy.id).not.toBe(firstBuy.id);
 
         expect(
             coordinator.getAllOrders().filter(
@@ -201,7 +235,8 @@ describe("StrategyExecutionCoordinator", () => {
     });
 
     it("should process market trades and update order state", () => {
-        const { buyOrder } = coordinator.updateQuotes(100000, 0.05);
+        const result = coordinator.updateQuotes(100000, 0.05);
+        const buyOrder = requireOrder(result.buyOrder);
 
         const trade: MarketTrade = {
             price: 99890,
@@ -223,7 +258,8 @@ describe("StrategyExecutionCoordinator", () => {
     });
 
     it("should preserve a partially filled order when its quote is unchanged", () => {
-        const { buyOrder } = coordinator.updateQuotes(100000, 0.05);
+        const result = coordinator.updateQuotes(100000, 0.05);
+        const buyOrder = requireOrder(result.buyOrder);
 
         coordinator.processTrade({
             price: 99890,
@@ -238,10 +274,11 @@ describe("StrategyExecutionCoordinator", () => {
         expect(updated?.remainingQuantity).toBeCloseTo(0.0006, 8);
 
         const refreshed = coordinator.updateQuotes(100000, 0.05);
+        const refreshedBuy = requireOrder(refreshed.buyOrder);
 
-        expect(refreshed.buyOrder.id).toBe(buyOrder.id);
-        expect(refreshed.buyOrder.status).toBe("PARTIALLY_FILLED");
+        expect(refreshedBuy.id).toBe(buyOrder.id);
+        expect(refreshedBuy.status).toBe("PARTIALLY_FILLED");
+
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 });
-

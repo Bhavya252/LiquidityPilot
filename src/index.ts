@@ -10,6 +10,14 @@ import { VirtualMatchingEngine } from "./execution/virtual-matching-engine.js";
 import { VirtualExecutionEngine } from "./execution/virtual-execution-engine.js";
 import { StrategyExecutionCoordinator } from "./execution/strategy-execution-coordinator.js";
 
+import { PortfolioManager } from "./portfolio/portfolio-manager.js";
+import { RiskManager } from "./risk/risk-manager.js";
+
+import {
+    portfolioConfig,
+    riskConfig
+} from "./config/simulation-config.js";
+
 import type { InventoryConfig } from "./strategy/types.js";
 
 console.log("Starting LiquidityPilot...");
@@ -25,6 +33,19 @@ const strategy = new MarketMakingStrategy(
     inventoryConfig
 );
 
+const portfolioManager = new PortfolioManager(portfolioConfig);
+
+const initialEquity =
+    portfolioConfig.initialCashBalance +
+    portfolioConfig.initialAssetBalance *
+    portfolioConfig.initialAverageEntryPrice;
+
+const riskManager = new RiskManager(
+    riskConfig,
+    initialEquity,
+    portfolioConfig.feeRate
+);
+
 const orderManager = new VirtualOrderManager();
 
 const matchingEngine = new VirtualMatchingEngine();
@@ -37,37 +58,41 @@ const executionEngine = new VirtualExecutionEngine(
 const coordinator = new StrategyExecutionCoordinator(
     strategy,
     orderManager,
-    executionEngine
+    executionEngine,
+    0.5,
+    portfolioManager,
+    riskManager
 );
 
 let tradeStreamStarted = false;
 
 let lastLoggedBid: number | null = null;
 let lastLoggedAsk: number | null = null;
+let latestMidPrice: number | null = null;
 
 // Receive live market prices and update virtual quotes.
 connectToBinanceBookTicker((midPrice) => {
+    latestMidPrice = midPrice;
 
     const updatedOrders = coordinator.updateQuotes(
         midPrice,
-        inventoryConfig.targetInventory
+        portfolioManager.getState().assetBalance
     );
 
-    const buyOrder = updatedOrders.buyOrder;
-    const sellOrder = updatedOrders.sellOrder;
+    const { buyOrder, sellOrder } = updatedOrders;
 
     if (
-        buyOrder.price !== lastLoggedBid ||
-        sellOrder.price !== lastLoggedAsk
+        buyOrder?.price !== lastLoggedBid ||
+        sellOrder?.price !== lastLoggedAsk
     ) {
         console.log("Updated market-making quotes:", {
             midPrice,
-            buyPrice: buyOrder.price,
-            sellPrice: sellOrder.price
+            buyPrice: buyOrder?.price ?? "REJECTED",
+            sellPrice: sellOrder?.price ?? "REJECTED"
         });
 
-        lastLoggedBid = buyOrder.price;
-        lastLoggedAsk = sellOrder.price;
+        lastLoggedBid = buyOrder?.price ?? null;
+        lastLoggedAsk = sellOrder?.price ?? null;
     }
 
     // Start the trade stream only once.
@@ -83,6 +108,18 @@ connectToBinanceBookTicker((midPrice) => {
                 console.log(
                     "Updated orders:",
                     coordinator.getAllOrders()
+                );
+
+                if (latestMidPrice !== null) {
+                    console.log(
+                        "Updated portfolio:",
+                        portfolioManager.getSnapshot(latestMidPrice)
+                    );
+                }
+
+                console.log(
+                    "Risk status:",
+                    riskManager.getState()
                 );
             }
         });

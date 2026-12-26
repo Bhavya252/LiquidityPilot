@@ -16,20 +16,21 @@ export class VirtualExecutionEngine {
         private readonly matchingEngine: VirtualMatchingEngine
     ) {}
 
-    processTrade(trade: MarketTrade): VirtualFill[] {
+    processTrade(
+        trade: MarketTrade,
+        beforeCommit?: (fills: VirtualFill[]) => void
+    ): VirtualFill[] {
         this.validateTrade(trade);
 
-        // Get all currently active orders.
         const activeOrders = this.orderManager
             .getAllOrders()
             .filter(
-                (order) =>
+                order =>
                     order.status === "OPEN" ||
                     order.status === "PARTIALLY_FILLED"
             );
 
-        // Only orders on the opposite side of the aggressor can match.
-        const eligibleOrders = activeOrders.filter((order) => {
+        const eligibleOrders = activeOrders.filter(order => {
             return (
                 (trade.aggressorSide === "SELL" && order.side === "BUY") ||
                 (trade.aggressorSide === "BUY" && order.side === "SELL")
@@ -50,18 +51,19 @@ export class VirtualExecutionEngine {
         let remainingTradeQuantity = trade.quantity;
 
         const newFills: VirtualFill[] = [];
+        const updatedOrders: VirtualOrder[] = [];
 
         for (const order of eligibleOrders) {
             if (remainingTradeQuantity <= 0) {
                 break;
             }
 
-            // Give the matching engine only the unallocated trade quantity.
             const availableTrade: MarketTrade = {
                 ...trade,
                 quantity: remainingTradeQuantity
             };
 
+            // The order is a local copy, not yet committed.
             const fill = this.matchingEngine.matchTrade(
                 order,
                 availableTrade
@@ -71,26 +73,29 @@ export class VirtualExecutionEngine {
                 continue;
             }
 
-            // Save the updated order in the manager.
-            this.orderManager.updateOrder(order);
-
-            // Record the fill.
-            this.fills.push(fill);
+            updatedOrders.push(order);
             newFills.push(fill);
 
-            // Prevent the same market volume from being reused.
             remainingTradeQuantity = Number(
-                (
-                    remainingTradeQuantity - fill.quantity
-                ).toFixed(8)
+                (remainingTradeQuantity - fill.quantity).toFixed(8)
             );
         }
+
+        // Process the entire fill batch before committing execution.
+        beforeCommit?.(newFills);
+
+        // Commit all matched orders and fills after successful processing.
+        for (const order of updatedOrders) {
+            this.orderManager.updateOrder(order);
+        }
+
+        this.fills.push(...newFills);
 
         return newFills;
     }
 
     getAllFills(): VirtualFill[] {
-        return this.fills.map((fill) => ({ ...fill }));
+        return this.fills.map(fill => ({ ...fill }));
     }
 
     private validateTrade(trade: MarketTrade): void {
