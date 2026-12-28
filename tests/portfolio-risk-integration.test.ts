@@ -14,6 +14,14 @@ import type { PortfolioConfig } from "../src/portfolio/types.js";
 import type { RiskConfig } from "../src/risk/types.js";
 import type { StrategyConfig, InventoryConfig } from "../src/strategy/types.js";
 
+import type { ExecutionPersistenceService } from "../src/database/services/execution-persistence.service.js";
+
+// Mock persistence so integration tests don't access PostgreSQL.
+const mockPersistenceService = {
+    persistExecution: async () => {},
+    persistOrderChanges: async () => {}
+} as unknown as ExecutionPersistenceService;
+
 describe("Portfolio and Risk Integration", () => {
     let coordinator: StrategyExecutionCoordinator;
     let portfolioManager: PortfolioManager;
@@ -77,6 +85,8 @@ describe("Portfolio and Risk Integration", () => {
             strategy,
             orderManager,
             executionEngine,
+            "test-simulation-id",
+            mockPersistenceService,
             0.5,
             portfolioManager,
             riskManager
@@ -87,12 +97,15 @@ describe("Portfolio and Risk Integration", () => {
         setup();
     });
 
-    it("should update portfolio balances after a BUY fill", () => {
-        const { buyOrder } = coordinator.updateQuotes(100_000, 0.05);
+    it("should update portfolio balances after a BUY fill", async () => {
+        const { buyOrder } = await coordinator.updateQuotes(
+            100_000,
+            0.05
+        );
 
         expect(buyOrder).not.toBeNull();
 
-        const fills = coordinator.processTrade({
+        const fills = await coordinator.processTrade({
             price: 99_890,
             quantity: 0.001,
             aggressorSide: "SELL",
@@ -108,12 +121,15 @@ describe("Portfolio and Risk Integration", () => {
         expect(state.totalFees).toBeCloseTo(0.0999, 8);
     });
 
-    it("should update portfolio balances after a SELL fill", () => {
-        const { sellOrder } = coordinator.updateQuotes(100_000, 0.05);
+    it("should update portfolio balances after a SELL fill", async () => {
+        const { sellOrder } = await coordinator.updateQuotes(
+            100_000,
+            0.05
+        );
 
         expect(sellOrder).not.toBeNull();
 
-        const fills = coordinator.processTrade({
+        const fills = await coordinator.processTrade({
             price: 100_110,
             quantity: 0.001,
             aggressorSide: "BUY",
@@ -129,10 +145,13 @@ describe("Portfolio and Risk Integration", () => {
         expect(state.totalFees).toBeCloseTo(0.1001, 8);
     });
 
-    it("should reject a BUY order that exceeds maximum inventory", () => {
+    it("should reject a BUY order that exceeds maximum inventory", async () => {
         setup(0.0505);
 
-        const result = coordinator.updateQuotes(100_000, 0.05);
+        const result = await coordinator.updateQuotes(
+            100_000,
+            0.05
+        );
 
         expect(result.buyOrder).toBeNull();
         expect(result.sellOrder).not.toBeNull();
@@ -143,23 +162,34 @@ describe("Portfolio and Risk Integration", () => {
                 order.status === "PARTIALLY_FILLED"
         );
 
-        expect(activeOrders.some(order => order.side === "BUY")).toBe(false);
-        expect(activeOrders.some(order => order.side === "SELL")).toBe(true);
+        expect(
+            activeOrders.some(order => order.side === "BUY")
+        ).toBe(false);
+
+        expect(
+            activeOrders.some(order => order.side === "SELL")
+        ).toBe(true);
     });
 
-    it("should retain an existing order when its replacement is rejected", () => {
+    it("should retain an existing order when its replacement is rejected", async () => {
         setup(0.0515);
 
-        const first = coordinator.updateQuotes(100_000, 0.05);
+        const first = await coordinator.updateQuotes(
+            100_000,
+            0.05
+        );
 
         expect(first.buyOrder).not.toBeNull();
 
         const originalBuyId = first.buyOrder!.id;
 
-        // A replacement of 0.002 BTC would exceed the 0.051 BTC limit.
+        // A replacement of 0.002 BTC would exceed the 0.0515 BTC limit.
         strategyConfig.quoteQuantity = 0.002;
 
-        const second = coordinator.updateQuotes(100_000, 0.05);
+        const second = await coordinator.updateQuotes(
+            100_000,
+            0.05
+        );
 
         expect(second.buyOrder?.id).toBe(originalBuyId);
 
@@ -170,10 +200,13 @@ describe("Portfolio and Risk Integration", () => {
         expect(originalOrder?.status).toBe("OPEN");
     });
 
-    it("should reject an order larger than the configured maximum order quantity", () => {
+    it("should reject an order larger than the configured maximum order quantity", async () => {
         strategyConfig.quoteQuantity = 0.002;
 
-        const result = coordinator.updateQuotes(100_000, 0.05);
+        const result = await coordinator.updateQuotes(
+            100_000,
+            0.05
+        );
 
         expect(result.buyOrder).toBeNull();
         expect(result.sellOrder).toBeNull();
@@ -187,4 +220,3 @@ describe("Portfolio and Risk Integration", () => {
         ).toHaveLength(0);
     });
 });
-

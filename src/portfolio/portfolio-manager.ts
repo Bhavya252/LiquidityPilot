@@ -255,4 +255,27 @@ processFills(fills: VirtualFill[]): PortfolioState {
             throw new Error("Fill timestamp must be non-negative and finite.");
         }
     }
+
+    createCheckpoint(): {
+    state: PortfolioState;
+    processedFillIds: Set<string>;
+    } {
+        return {
+            state: { ...this.state },
+            processedFillIds: new Set(this.processedFillIds)
+        };
+    }
+
+    restoreCheckpoint(checkpoint: {
+    state: PortfolioState;
+    processedFillIds: Set<string>;
+    }): void {
+        this.state = { ...checkpoint.state };
+
+        this.processedFillIds.clear();
+
+        for (const fillId of checkpoint.processedFillIds) {
+        this.processedFillIds.add(fillId);
+        }
+    }
 }

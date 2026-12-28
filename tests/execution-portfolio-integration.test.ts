@@ -7,7 +7,7 @@ import { VirtualExecutionEngine } from "../src/execution/virtual-execution-engin
 import { PortfolioManager } from "../src/portfolio/portfolio-manager.js";
 
 describe("Execution and Portfolio Integration", () => {
-    it("should update portfolio balances after a BUY fill", () => {
+    it("should update portfolio balances after a BUY fill", async () => {
         const orderManager = new VirtualOrderManager();
         const matchingEngine = new VirtualMatchingEngine();
 
@@ -31,7 +31,7 @@ describe("Execution and Portfolio Integration", () => {
         });
 
         // A SELL-aggressor trade at $46,990 can match our BUY order.
-        const fills = executionEngine.processTrade({
+        const fills = await executionEngine.processTrade({
             price: 46_990,
             quantity: 0.001,
             aggressorSide: "SELL",
@@ -52,7 +52,7 @@ describe("Execution and Portfolio Integration", () => {
         expect(state.totalFees).toBeCloseTo(0.047);
     });
 
-    it("should update portfolio balances after a SELL fill", () => {
+    it("should update portfolio balances after a SELL fill", async () => {
         const orderManager = new VirtualOrderManager();
         const matchingEngine = new VirtualMatchingEngine();
 
@@ -76,7 +76,7 @@ describe("Execution and Portfolio Integration", () => {
         });
 
         // A BUY-aggressor trade at $47,110 can match our SELL order.
-        const fills = executionEngine.processTrade({
+        const fills = await executionEngine.processTrade({
             price: 47_110,
             quantity: 0.001,
             aggressorSide: "BUY",
@@ -96,3 +96,4 @@ describe("Execution and Portfolio Integration", () => {
         expect(state.realizedPnL).toBeCloseTo(0.0529);
     });
 });
+

@@ -8,17 +8,22 @@ import { VirtualMatchingEngine } from "../src/execution/virtual-matching-engine.
 import { VirtualExecutionEngine } from "../src/execution/virtual-execution-engine.js";
 import { StrategyExecutionCoordinator } from "../src/execution/strategy-execution-coordinator.js";
 
-import type {
-    StrategyConfig,
-    InventoryConfig
-} from "../src/strategy/types.js";
+import type { StrategyConfig, InventoryConfig } from "../src/strategy/types.js";
 
 import type {
     MarketTrade,
     VirtualOrder
 } from "../src/execution/order-types.js";
 
-// These original tests run without risk controls.
+import type { ExecutionPersistenceService } from "../src/database/services/execution-persistence.service.js";
+
+// Mock persistence: these unit tests should not access PostgreSQL.
+const mockPersistenceService = {
+    persistExecution: async () => {},
+    persistOrderChanges: async () => {}
+} as unknown as ExecutionPersistenceService;
+
+// These tests run without risk controls.
 // This helper makes their expectation explicit to TypeScript.
 function requireOrder(order: VirtualOrder | null): VirtualOrder {
     if (order === null) {
@@ -64,12 +69,15 @@ describe("StrategyExecutionCoordinator", () => {
         coordinator = new StrategyExecutionCoordinator(
             strategy,
             orderManager,
-            executionEngine
+            executionEngine,
+            "test-simulation-id",
+            mockPersistenceService,
+            0.5
         );
     });
 
-    it("should create BUY and SELL orders from strategy quotes", () => {
-        const result = coordinator.updateQuotes(100000, 0.05);
+    it("should create BUY and SELL orders from strategy quotes", async () => {
+        const result = await coordinator.updateQuotes(100000, 0.05);
 
         const buyOrder = requireOrder(result.buyOrder);
         const sellOrder = requireOrder(result.sellOrder);
@@ -85,9 +93,60 @@ describe("StrategyExecutionCoordinator", () => {
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 
-    it("should not create duplicate orders when the quote is unchanged", () => {
-        const first = coordinator.updateQuotes(100000, 0.05);
-        const second = coordinator.updateQuotes(100000, 0.05);
+
+it("should restore previous orders when order persistence fails", async () => {
+    // First create valid BUY and SELL orders.
+    const first = await coordinator.updateQuotes(100000, 0.05);
+
+    const originalBuy = requireOrder(first.buyOrder);
+    const originalSell = requireOrder(first.sellOrder);
+
+    // Take a snapshot of the existing orders.
+    const ordersBeforeUpdate = coordinator.getAllOrders();
+
+    // Simulate a database persistence failure.
+    const failingPersistenceService = {
+        persistExecution: async () => {},
+        persistOrderChanges: async () => {
+            throw new Error("Database persistence failed.");
+        }
+    } as unknown as ExecutionPersistenceService;
+
+    // Use the same order manager and execution engine.
+    // Only the persistence service is different.
+    const strategy = new MarketMakingStrategy(
+        strategyConfig,
+        {
+            targetInventory: 0.05,
+            maxInventoryDeviation: 0.10,
+            maxInventorySkewBps: 10
+        }
+    );
+
+    const failingCoordinator = new StrategyExecutionCoordinator(
+        strategy,
+        orderManager,
+        executionEngine,
+        "test-simulation-id",
+        failingPersistenceService,
+        0.5
+    );
+
+    // A changed market price triggers order replacement.
+    await expect(
+        failingCoordinator.updateQuotes(101000, 0.05)
+    ).rejects.toThrow("Database persistence failed.");
+
+    // Previous orders should be restored exactly.
+    expect(orderManager.getOrder(originalBuy.id)).toEqual(originalBuy);
+    expect(orderManager.getOrder(originalSell.id)).toEqual(originalSell);
+
+    expect(coordinator.getAllOrders()).toEqual(ordersBeforeUpdate);
+    });
+
+    it("should not create duplicate orders when the quote is unchanged", async () => {
+        const first = await coordinator.updateQuotes(100000, 0.05);
+        const second = await coordinator.updateQuotes(100000, 0.05);
 
         const firstBuy = requireOrder(first.buyOrder);
         const firstSell = requireOrder(first.sellOrder);
@@ -100,9 +159,9 @@ describe("StrategyExecutionCoordinator", () => {
         expect(coordinator.getAllOrders()).toHaveLength(2);
     });
 
-    it("should cancel and replace orders when the quote changes beyond the threshold", () => {
-        const first = coordinator.updateQuotes(100000, 0.05);
-        const second = coordinator.updateQuotes(101000, 0.05);
+    it("should cancel and replace orders when the quote changes beyond the threshold", async () => {
+        const first = await coordinator.updateQuotes(100000, 0.05);
+        const second = await coordinator.updateQuotes(101000, 0.05);
 
         const firstBuy = requireOrder(first.buyOrder);
         const firstSell = requireOrder(first.sellOrder);
@@ -126,9 +185,9 @@ describe("StrategyExecutionCoordinator", () => {
         expect(coordinator.getAllOrders()).toHaveLength(4);
     });
 
-    it("should retain existing orders when price changes are below the threshold", () => {
-        const first = coordinator.updateQuotes(100000, 0.05);
-        const second = coordinator.updateQuotes(100000.25, 0.05);
+    it("should retain existing orders when price changes are below the threshold", async () => {
+        const first = await coordinator.updateQuotes(100000, 0.05);
+        const second = await coordinator.updateQuotes(100000.25, 0.05);
 
         const firstBuy = requireOrder(first.buyOrder);
         const firstSell = requireOrder(first.sellOrder);
@@ -144,9 +203,9 @@ describe("StrategyExecutionCoordinator", () => {
         expect(secondSell.status).toBe("OPEN");
     });
 
-    it("should replace orders when the price change reaches the threshold", () => {
-        const first = coordinator.updateQuotes(100000, 0.05);
-        const second = coordinator.updateQuotes(100000.51, 0.05);
+    it("should replace orders when the price change reaches the threshold", async () => {
+        const first = await coordinator.updateQuotes(100000, 0.05);
+        const second = await coordinator.updateQuotes(100000.51, 0.05);
 
         const firstBuy = requireOrder(first.buyOrder);
         const secondBuy = requireOrder(second.buyOrder);
@@ -158,12 +217,12 @@ describe("StrategyExecutionCoordinator", () => {
         ).toBe("CANCELLED");
     });
 
-    it("should replace orders when the quantity changes even if price change is below threshold", () => {
-        const first = coordinator.updateQuotes(100000, 0.05);
+    it("should replace orders when the quantity changes even if price change is below threshold", async () => {
+        const first = await coordinator.updateQuotes(100000, 0.05);
 
         strategyConfig.quoteQuantity = 0.002;
 
-        const second = coordinator.updateQuotes(100000.25, 0.05);
+        const second = await coordinator.updateQuotes(100000.25, 0.05);
 
         const firstBuy = requireOrder(first.buyOrder);
         const firstSell = requireOrder(first.sellOrder);
@@ -177,8 +236,8 @@ describe("StrategyExecutionCoordinator", () => {
         expect(secondSell.quantity).toBe(0.002);
     });
 
-    it("should cancel duplicate active orders and create one replacement", () => {
-        const first = coordinator.updateQuotes(100000, 0.05);
+    it("should cancel duplicate active orders and create one replacement", async () => {
+        const first = await coordinator.updateQuotes(100000, 0.05);
         const firstBuy = requireOrder(first.buyOrder);
 
         const duplicateBuy = orderManager.createOrder({
@@ -187,7 +246,7 @@ describe("StrategyExecutionCoordinator", () => {
             quantity: firstBuy.quantity
         });
 
-        const second = coordinator.updateQuotes(100000, 0.05);
+        const second = await coordinator.updateQuotes(100000, 0.05);
         const secondBuy = requireOrder(second.buyOrder);
 
         expect(
@@ -202,7 +261,7 @@ describe("StrategyExecutionCoordinator", () => {
 
         expect(
             coordinator.getAllOrders().filter(
-                (order) =>
+                order =>
                     order.side === "BUY" &&
                     (
                         order.status === "OPEN" ||
@@ -227,6 +286,8 @@ describe("StrategyExecutionCoordinator", () => {
                 strategy,
                 orderManager,
                 executionEngine,
+                "test-simulation-id",
+                mockPersistenceService,
                 -0.5
             );
         }).toThrow(
@@ -234,8 +295,8 @@ describe("StrategyExecutionCoordinator", () => {
         );
     });
 
-    it("should process market trades and update order state", () => {
-        const result = coordinator.updateQuotes(100000, 0.05);
+    it("should process market trades and update order state", async () => {
+        const result = await coordinator.updateQuotes(100000, 0.05);
         const buyOrder = requireOrder(result.buyOrder);
 
         const trade: MarketTrade = {
@@ -245,7 +306,7 @@ describe("StrategyExecutionCoordinator", () => {
             timestamp: Date.now()
         };
 
-        const fills = coordinator.processTrade(trade);
+        const fills = await coordinator.processTrade(trade);
 
         expect(fills).toHaveLength(1);
         expect(fills[0].orderId).toBe(buyOrder.id);
@@ -257,11 +318,11 @@ describe("StrategyExecutionCoordinator", () => {
         expect(coordinator.getAllFills()).toHaveLength(1);
     });
 
-    it("should preserve a partially filled order when its quote is unchanged", () => {
-        const result = coordinator.updateQuotes(100000, 0.05);
+    it("should preserve a partially filled order when its quote is unchanged", async () => {
+        const result = await coordinator.updateQuotes(100000, 0.05);
         const buyOrder = requireOrder(result.buyOrder);
 
-        coordinator.processTrade({
+        await coordinator.processTrade({
             price: 99890,
             quantity: 0.0004,
             aggressorSide: "SELL",
@@ -273,7 +334,7 @@ describe("StrategyExecutionCoordinator", () => {
         expect(updated?.status).toBe("PARTIALLY_FILLED");
         expect(updated?.remainingQuantity).toBeCloseTo(0.0006, 8);
 
-        const refreshed = coordinator.updateQuotes(100000, 0.05);
+        const refreshed = await coordinator.updateQuotes(100000, 0.05);
         const refreshedBuy = requireOrder(refreshed.buyOrder);
 
         expect(refreshedBuy.id).toBe(buyOrder.id);
