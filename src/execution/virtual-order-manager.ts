@@ -101,5 +101,15 @@ export class VirtualOrderManager {
 
         this.orders.set(order.id, { ...order });
     }
+        createCheckpoint(): VirtualOrder[] {
+        return this.getAllOrders();
+    }
 
+    restoreCheckpoint(orders: VirtualOrder[]): void {
+        this.orders.clear();
+
+        for (const order of orders) {
+            this.orders.set(order.id, { ...order });
+        }
+    }
 }

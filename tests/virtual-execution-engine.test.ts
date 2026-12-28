@@ -22,7 +22,7 @@ describe("VirtualExecutionEngine", () => {
         );
     });
 
-    it("should update the manager's stored order after a fill", () => {
+    it("should update the manager's stored order after a fill", async () => {
         const order = orderManager.createOrder({
             side: "BUY",
             price: 99900,
@@ -36,7 +36,7 @@ describe("VirtualExecutionEngine", () => {
             timestamp: Date.now()
         };
 
-        executionEngine.processTrade(trade);
+        await executionEngine.processTrade(trade);
 
         const updatedOrder = orderManager.getOrder(order.id);
 
@@ -45,7 +45,7 @@ describe("VirtualExecutionEngine", () => {
         expect(updatedOrder?.remainingQuantity).toBe(0);
     });
 
-    it("should record fills in execution history", () => {
+    it("should record fills in execution history", async () => {
         orderManager.createOrder({
             side: "BUY",
             price: 99900,
@@ -59,14 +59,14 @@ describe("VirtualExecutionEngine", () => {
             timestamp: Date.now()
         };
 
-        const newFills = executionEngine.processTrade(trade);
+        const newFills = await executionEngine.processTrade(trade);
 
         expect(newFills).toHaveLength(1);
         expect(executionEngine.getAllFills()).toHaveLength(1);
         expect(newFills[0].quantity).toBe(0.001);
     });
 
-    it("should distribute trade quantity across multiple eligible orders", () => {
+    it("should distribute trade quantity across multiple eligible orders", async () => {
         const firstOrder = orderManager.createOrder({
             side: "BUY",
             price: 99900,
@@ -86,7 +86,7 @@ describe("VirtualExecutionEngine", () => {
             timestamp: Date.now()
         };
 
-        const fills = executionEngine.processTrade(trade);
+        const fills = await executionEngine.processTrade(trade);
 
         expect(fills).toHaveLength(2);
 
@@ -108,7 +108,7 @@ describe("VirtualExecutionEngine", () => {
         expect(totalFilled).toBeCloseTo(0.001, 8);
     });
 
-    it("should prioritize better-priced BUY orders", () => {
+    it("should prioritize better-priced BUY orders", async () => {
         const lowerPricedOrder = orderManager.createOrder({
             side: "BUY",
             price: 99900,
@@ -128,7 +128,7 @@ describe("VirtualExecutionEngine", () => {
             timestamp: Date.now()
         };
 
-        executionEngine.processTrade(trade);
+        await executionEngine.processTrade(trade);
 
         expect(
             orderManager.getOrder(higherPricedOrder.id)?.status
@@ -139,7 +139,7 @@ describe("VirtualExecutionEngine", () => {
         ).toBe("OPEN");
     });
 
-    it("should not match cancelled orders", () => {
+    it("should not match cancelled orders", async () => {
         const order = orderManager.createOrder({
             side: "BUY",
             price: 99900,
@@ -155,13 +155,13 @@ describe("VirtualExecutionEngine", () => {
             timestamp: Date.now()
         };
 
-        const fills = executionEngine.processTrade(trade);
+        const fills = await executionEngine.processTrade(trade);
 
         expect(fills).toHaveLength(0);
         expect(orderManager.getOrder(order.id)?.status).toBe("CANCELLED");
     });
 
-    it("should reject invalid market trades", () => {
+    it("should reject invalid market trades", async () => {
         const invalidTrade = {
             price: 0,
             quantity: 0.001,
@@ -169,19 +169,19 @@ describe("VirtualExecutionEngine", () => {
             timestamp: Date.now()
         } as MarketTrade;
 
-        expect(() => {
-            executionEngine.processTrade(invalidTrade);
-        }).toThrow("Invalid market trade.");
+        await expect(
+            executionEngine.processTrade(invalidTrade)
+        ).rejects.toThrow("Invalid market trade.");
     });
 
-    it("should return copies of fill history", () => {
+    it("should return copies of fill history", async () => {
         orderManager.createOrder({
             side: "BUY",
             price: 99900,
             quantity: 0.001
         });
 
-        executionEngine.processTrade({
+        await executionEngine.processTrade({
             price: 99890,
             quantity: 0.001,
             aggressorSide: "SELL",

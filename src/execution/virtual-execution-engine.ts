@@ -16,10 +16,13 @@ export class VirtualExecutionEngine {
         private readonly matchingEngine: VirtualMatchingEngine
     ) {}
 
-    processTrade(
+    async processTrade(
         trade: MarketTrade,
-        beforeCommit?: (fills: VirtualFill[]) => void
-    ): VirtualFill[] {
+        beforeCommit?: (
+            fills: VirtualFill[],
+            updatedOrders: VirtualOrder[]
+        ) => Promise<void>
+    ): Promise<VirtualFill[]> {
         this.validateTrade(trade);
 
         const activeOrders = this.orderManager
@@ -81,10 +84,13 @@ export class VirtualExecutionEngine {
             );
         }
 
-        // Process the entire fill batch before committing execution.
-        beforeCommit?.(newFills);
+        // Allow portfolio processing and database persistence
+        // before committing the proposed execution changes.
+        if (beforeCommit) {
+            await beforeCommit(newFills, updatedOrders);
+        }
 
-        // Commit all matched orders and fills after successful processing.
+        // Commit matched orders after successful processing.
         for (const order of updatedOrders) {
             this.orderManager.updateOrder(order);
         }

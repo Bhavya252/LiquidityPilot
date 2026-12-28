@@ -7,9 +7,13 @@ import { VirtualExecutionEngine } from "./virtual-execution-engine.js";
 import { PortfolioManager } from "../portfolio/portfolio-manager.js";
 import { RiskManager } from "../risk/risk-manager.js";
 
+import { ExecutionPersistenceService } from "../database/services/execution-persistence.service.js";
+
 import type {
     OrderSide,
-    VirtualOrder
+    VirtualOrder,
+    VirtualFill,
+    MarketTrade
 } from "./order-types.js";
 
 export class StrategyExecutionCoordinator {
@@ -19,6 +23,8 @@ export class StrategyExecutionCoordinator {
         private readonly strategy: MarketMakingStrategy,
         private readonly orderManager: VirtualOrderManager,
         private readonly executionEngine: VirtualExecutionEngine,
+        private readonly simulationId: string,
+        private readonly persistenceService: ExecutionPersistenceService,
         private readonly minimumPriceChange: number = 0.5,
         private readonly portfolioManager?: PortfolioManager,
         private readonly riskManager?: RiskManager
@@ -32,6 +38,10 @@ export class StrategyExecutionCoordinator {
             );
         }
 
+        if (!simulationId.trim()) {
+            throw new Error("Simulation ID is required.");
+        }
+
         if (
             (portfolioManager && !riskManager) ||
             (!portfolioManager && riskManager)
@@ -42,62 +52,111 @@ export class StrategyExecutionCoordinator {
         }
     }
 
-    updateQuotes(
+    async updateQuotes(
         midPrice: number,
         currentInventory: number
-    ): {
+    ): Promise<{
         buyOrder: VirtualOrder | null;
         sellOrder: VirtualOrder | null;
-    } {
+    }> {
+        // Save the current order state in case database persistence fails.
+        const orderCheckpoint = this.orderManager.createCheckpoint();
+
+        const cancelledOrders: VirtualOrder[] = [];
+        const newOrders: VirtualOrder[] = [];
+
         this.lastMidPrice = midPrice;
 
-        const quote = this.strategy.generateQuote(
-            midPrice,
-            currentInventory
-        );
+        try {
+            const quote = this.strategy.generateQuote(
+                midPrice,
+                currentInventory
+            );
 
-        const buyOrder = this.reconcileOrder(
-            "BUY",
-            quote.bidPrice,
-            quote.bidQuantity
-        );
+            const buyOrder = this.reconcileOrder(
+                "BUY",
+                quote.bidPrice,
+                quote.bidQuantity,
+                cancelledOrders,
+                newOrders
+            );
 
-        const sellOrder = this.reconcileOrder(
-            "SELL",
-            quote.askPrice,
-            quote.askQuantity
-        );
+            const sellOrder = this.reconcileOrder(
+                "SELL",
+                quote.askPrice,
+                quote.askQuantity,
+                cancelledOrders,
+                newOrders
+            );
 
-        return { buyOrder, sellOrder };
+            // Persist both sides of the quote in one database transaction.
+            await this.persistenceService.persistOrderChanges(
+                this.simulationId,
+                cancelledOrders,
+                newOrders
+            );
+
+            return { buyOrder, sellOrder };
+        } catch (error) {
+            // Restore in-memory orders if persistence or quote processing fails.
+            this.orderManager.restoreCheckpoint(orderCheckpoint);
+            throw error;
+        }
     }
 
-    processTrade(
-    trade: Parameters<VirtualExecutionEngine["processTrade"]>[0]
-) {
-    return this.executionEngine.processTrade(
-        trade,
-        fills => {
-            this.portfolioManager?.processFills(fills);
-        }
-    );
-}
+    async processTrade(
+        trade: MarketTrade
+    ): Promise<VirtualFill[]> {
+        return this.executionEngine.processTrade(
+            trade,
+            async (fills, updatedOrders) => {
+                if (fills.length === 0) {
+                    return;
+                }
+
+                const portfolioCheckpoint =
+                    this.portfolioManager?.createCheckpoint();
+
+                try {
+                    this.portfolioManager?.processFills(fills);
+
+                    await this.persistenceService.persistExecution(
+                        this.simulationId,
+                        fills,
+                        updatedOrders
+                    );
+                } catch (error) {
+                    if (portfolioCheckpoint) {
+                        this.portfolioManager?.restoreCheckpoint(
+                            portfolioCheckpoint
+                        );
+                    }
+
+                    throw error;
+                }
+            }
+        );
+    }
+
     getAllOrders(): VirtualOrder[] {
         return this.orderManager.getAllOrders();
     }
 
-    getAllFills() {
+    getAllFills(): VirtualFill[] {
         return this.executionEngine.getAllFills();
     }
 
     private reconcileOrder(
         side: OrderSide,
         price: number,
-        quantity: number
+        quantity: number,
+        cancelledOrders: VirtualOrder[],
+        newOrders: VirtualOrder[]
     ): VirtualOrder | null {
         const activeOrders = this.orderManager
             .getAllOrders()
             .filter(
-                (order) =>
+                order =>
                     order.side === side &&
                     (
                         order.status === "OPEN" ||
@@ -126,7 +185,7 @@ export class StrategyExecutionCoordinator {
             }
         }
 
-        // Check risk before cancelling any existing orders.
+        // Evaluate the replacement before cancelling existing orders.
         if (this.portfolioManager && this.riskManager) {
             if (this.lastMidPrice === null) {
                 throw new Error(
@@ -137,8 +196,6 @@ export class StrategyExecutionCoordinator {
             const portfolioSnapshot =
                 this.portfolioManager.getSnapshot(this.lastMidPrice);
 
-            // Exclude orders on the side being replaced.
-            // Their reservations will be released if this quote is approved.
             const reservations = this.calculateReservations(side);
 
             const decision = this.riskManager.evaluateOrder(
@@ -156,21 +213,28 @@ export class StrategyExecutionCoordinator {
                     `Risk rejected ${side} quote: ${decision.reason}`
                 );
 
-                // Keep the existing quote if one is already active.
                 return existingOrder ?? null;
             }
         }
 
-        // Only cancel old orders after the replacement is approved.
+        // Record cancelled orders so their updated states can be persisted.
         for (const order of activeOrders) {
-            this.orderManager.cancelOrder(order.id);
+            const cancelledOrder =
+                this.orderManager.cancelOrder(order.id);
+
+            cancelledOrders.push(cancelledOrder);
         }
 
-        return this.orderManager.createOrder({
+        // Create and record the replacement order.
+        const createdOrder = this.orderManager.createOrder({
             side,
             price,
             quantity
         });
+
+        newOrders.push(createdOrder);
+
+        return createdOrder;
     }
 
     private calculateReservations(
@@ -183,7 +247,7 @@ export class StrategyExecutionCoordinator {
         const activeOrders = this.orderManager
             .getAllOrders()
             .filter(
-                (order) =>
+                order =>
                     order.side !== excludedSide &&
                     (
                         order.status === "OPEN" ||
