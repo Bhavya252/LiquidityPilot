@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "LiquidityPilot is a Node.js and TypeScript-based market-making simulation system built to explore automated trading strategies, real-time market data processing, virtual order execution, inventory management, and risk controls.",
   "main": "index.js",
+  "migrate": "node-pg-migrate",
   "directories": {
     "doc": "docs"
   },
@@ -10,22 +11,28 @@
     "test": "vitest run",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "migrate:run": "tsx src/database/migrate.ts"
+    
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
     "dotenv": "^18.0.10",
+    "pg": "^8.23.1",
     "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
+    "node-pg-migrate": "^9.0.1",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vite": "^8.4.4",
     "vitest": "^5.1.2"
   },
   "type": "module"
+  
 }
