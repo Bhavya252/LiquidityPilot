@@ -1,0 +1,1578 @@
+
+
+==================================================
+FILE: src/index.ts
+==================================================
+
+
+import { connectToBinance } from "./market-data/binance-trade-stream.js";
+import { connectToBinanceBookTicker } from "./market-data/binance-book-ticker.js";
+
+import { strategyConfig } from "./strategy/strategy-config.js";
+import { MarketMakingStrategy } from "./strategy/market-making-strategy.js";
+
+import { VirtualOrderManager } from "./execution/virtual-order-manager.js";
+import { VirtualMatchingEngine } from "./execution/virtual-matching-engine.js";
+import { VirtualExecutionEngine } from "./execution/virtual-execution-engine.js";
+import { StrategyExecutionCoordinator } from "./execution/strategy-execution-coordinator.js";
+
+import type { InventoryConfig } from "./strategy/types.js";
+
+console.log("Starting LiquidityPilot...");
+
+const inventoryConfig: InventoryConfig = {
+    targetInventory: 0.05,
+    maxInventoryDeviation: 0.03,
+    maxInventorySkewBps: 10
+};
+
+const strategy = new MarketMakingStrategy(
+    strategyConfig,
+    inventoryConfig
+);
+
+const orderManager = new VirtualOrderManager();
+
+const matchingEngine = new VirtualMatchingEngine();
+
+const executionEngine = new VirtualExecutionEngine(
+    orderManager,
+    matchingEngine
+);
+
+const coordinator = new StrategyExecutionCoordinator(
+    strategy,
+    orderManager,
+    executionEngine
+);
+
+let tradeStreamStarted = false;
+
+let lastLoggedBid: number | null = null;
+let lastLoggedAsk: number | null = null;
+
+// Receive live market prices and update virtual quotes.
+connectToBinanceBookTicker((midPrice) => {
+
+    const updatedOrders = coordinator.updateQuotes(
+        midPrice,
+        inventoryConfig.targetInventory
+    );
+
+    const buyOrder = updatedOrders.buyOrder;
+    const sellOrder = updatedOrders.sellOrder;
+
+    if (
+        buyOrder.price !== lastLoggedBid ||
+        sellOrder.price !== lastLoggedAsk
+    ) {
+        console.log("Updated market-making quotes:", {
+            midPrice,
+            buyPrice: buyOrder.price,
+            sellPrice: sellOrder.price
+        });
+
+        lastLoggedBid = buyOrder.price;
+        lastLoggedAsk = sellOrder.price;
+    }
+
+    // Start the trade stream only once.
+    if (!tradeStreamStarted) {
+        tradeStreamStarted = true;
+
+        connectToBinance((trade) => {
+            const fills = coordinator.processTrade(trade);
+
+            if (fills.length > 0) {
+                console.log("New virtual fills:", fills);
+
+                console.log(
+                    "Updated orders:",
+                    coordinator.getAllOrders()
+                );
+            }
+        });
+    }
+});
+
+
+==================================================
+FILE: src/execution/strategy-execution-coordinator.ts
+==================================================
+
+
+import { MarketMakingStrategy } from "../strategy/market-making-strategy.js";
+
+import { VirtualOrderManager } from "./virtual-order-manager.js";
+import { VirtualExecutionEngine } from "./virtual-execution-engine.js";
+
+import type {
+    OrderSide,
+    VirtualOrder
+} from "./order-types.js";
+
+export class StrategyExecutionCoordinator {
+    constructor(
+        private readonly strategy: MarketMakingStrategy,
+        private readonly orderManager: VirtualOrderManager,
+        private readonly executionEngine: VirtualExecutionEngine,
+        private readonly minimumPriceChange: number = 0.5
+    ) {
+        if (
+            !Number.isFinite(minimumPriceChange) ||
+            minimumPriceChange < 0
+        ) {
+            throw new Error(
+                "Minimum price change must be a non-negative finite number."
+            );
+        }
+    }
+
+    updateQuotes(
+        midPrice: number,
+        currentInventory: number
+    ): { buyOrder: VirtualOrder; sellOrder: VirtualOrder } {
+
+        // Step 1: Generate the latest strategy quote.
+        const quote = this.strategy.generateQuote(
+            midPrice,
+            currentInventory
+        );
+
+        // Step 2: Reconcile the BUY order.
+        const buyOrder = this.reconcileOrder(
+            "BUY",
+            quote.bidPrice,
+            quote.bidQuantity
+        );
+
+        // Step 3: Reconcile the SELL order.
+        const sellOrder = this.reconcileOrder(
+            "SELL",
+            quote.askPrice,
+            quote.askQuantity
+        );
+
+        return { buyOrder, sellOrder };
+    }
+
+    processTrade(
+        trade: Parameters<VirtualExecutionEngine["processTrade"]>[0]
+    ) {
+        return this.executionEngine.processTrade(trade);
+    }
+
+    getAllOrders(): VirtualOrder[] {
+        return this.orderManager.getAllOrders();
+    }
+
+    getAllFills() {
+        return this.executionEngine.getAllFills();
+    }
+
+    private reconcileOrder(
+        side: OrderSide,
+        price: number,
+        quantity: number
+    ): VirtualOrder {
+
+        // Find active orders on the requested side.
+        const activeOrders = this.orderManager
+            .getAllOrders()
+            .filter(
+                (order) =>
+                    order.side === side &&
+                    (
+                        order.status === "OPEN" ||
+                        order.status === "PARTIALLY_FILLED"
+                    )
+            );
+
+        const existingOrder = activeOrders[0];
+
+        // Check whether exactly one active order already exists.
+        if (
+            activeOrders.length === 1 &&
+            existingOrder !== undefined
+        ) {
+            const priceDifference = Math.abs(
+                existingOrder.price - price
+            );
+
+            const quantityUnchanged =
+                existingOrder.quantity === quantity;
+
+            // Keep the existing order if the price movement
+            // is smaller than our configured threshold.
+            if (
+                priceDifference < this.minimumPriceChange &&
+                quantityUnchanged
+            ) {
+                return existingOrder;
+            }
+        }
+
+        // Cancel outdated or duplicate active orders.
+        for (const order of activeOrders) {
+            this.orderManager.cancelOrder(order.id);
+        }
+
+        // Create the replacement order.
+        return this.orderManager.createOrder({
+            side,
+            price,
+            quantity
+        });
+    }
+}
+
+
+==================================================
+FILE: src/portfolio/portfolio-manager.ts
+==================================================
+
+
+import type { VirtualFill } from "../execution/order-types.js";
+import type {
+    PortfolioConfig,
+    PortfolioState,
+    PortfolioSnapshot
+} from "./types.js";
+
+const BALANCE_EPSILON = 1e-10;
+
+export class PortfolioManager {
+    private state: PortfolioState;
+    private readonly feeRate: number;
+    private readonly processedFillIds = new Set<string>();
+
+    constructor(config: PortfolioConfig) {
+        this.validateConfig(config);
+
+        this.feeRate = config.feeRate;
+
+        this.state = {
+            cashBalance: config.initialCashBalance,
+            assetBalance: config.initialAssetBalance,
+            averageEntryPrice: config.initialAverageEntryPrice,
+            realizedPnL: 0,
+            totalFees: 0,
+            updatedAt: Date.now()
+        };
+    }
+
+    processFill(fill: VirtualFill): PortfolioState {
+        this.validateFill(fill);
+
+        if (this.processedFillIds.has(fill.id)) {
+            throw new Error(`Fill ${fill.id} has already been processed.`);
+        }
+
+        const grossValue = fill.price * fill.quantity;
+
+        if (!Number.isFinite(grossValue)) {
+            throw new Error("Fill value exceeds the supported numeric range.");
+        }
+
+        const fee = grossValue * this.feeRate;
+
+        if (!Number.isFinite(fee)) {
+            throw new Error("Calculated fee exceeds the supported numeric range.");
+        }
+
+        if (fill.side === "BUY") {
+            this.processBuy(fill, grossValue, fee);
+        } else {
+            this.processSell(fill, grossValue, fee);
+        }
+
+        this.state.totalFees += fee;
+        this.state.updatedAt = Date.now();
+
+        this.processedFillIds.add(fill.id);
+
+        return this.getState();
+    }
+
+    getState(): PortfolioState {
+        return { ...this.state };
+    }
+
+    getSnapshot(marketPrice: number): PortfolioSnapshot {
+        if (!Number.isFinite(marketPrice) || marketPrice <= 0) {
+            throw new Error("Market price must be a positive finite number.");
+        }
+
+        const marketValue = this.state.assetBalance * marketPrice;
+
+        const unrealizedPnL =
+            marketValue -
+            this.state.assetBalance * this.state.averageEntryPrice;
+
+        const totalEquity = this.state.cashBalance + marketValue;
+
+        return {
+            cashBalance: this.state.cashBalance,
+            assetBalance: this.state.assetBalance,
+            averageEntryPrice: this.state.averageEntryPrice,
+            realizedPnL: this.state.realizedPnL,
+            unrealizedPnL,
+            totalFees: this.state.totalFees,
+            marketPrice,
+            marketValue,
+            totalEquity
+        };
+    }
+
+    private processBuy(
+        fill: VirtualFill,
+        grossValue: number,
+        fee: number
+    ): void {
+        const totalCost = grossValue + fee;
+
+        if (this.state.cashBalance + BALANCE_EPSILON < totalCost) {
+            throw new Error("Insufficient cash balance to execute BUY fill.");
+        }
+
+        const newAssetBalance =
+            this.state.assetBalance + fill.quantity;
+
+        const existingCostBasis =
+            this.state.assetBalance * this.state.averageEntryPrice;
+
+        const newAverageEntryPrice =
+            (existingCostBasis + totalCost) / newAssetBalance;
+
+        this.state.cashBalance -= totalCost;
+        this.state.assetBalance = newAssetBalance;
+        this.state.averageEntryPrice = newAverageEntryPrice;
+    }
+
+    private processSell(
+        fill: VirtualFill,
+        grossValue: number,
+        fee: number
+    ): void {
+        if (
+            this.state.assetBalance + BALANCE_EPSILON <
+            fill.quantity
+        ) {
+            throw new Error("Insufficient asset balance to execute SELL fill.");
+        }
+
+        const costBasis =
+            this.state.averageEntryPrice * fill.quantity;
+
+        const netProceeds = grossValue - fee;
+
+        const realizedProfit = netProceeds - costBasis;
+
+        const remainingBalance =
+            this.state.assetBalance - fill.quantity;
+
+        this.state.cashBalance += netProceeds;
+        this.state.realizedPnL += realizedProfit;
+
+        if (remainingBalance <= BALANCE_EPSILON) {
+            this.state.assetBalance = 0;
+            this.state.averageEntryPrice = 0;
+        } else {
+            this.state.assetBalance = remainingBalance;
+        }
+    }
+
+    private validateConfig(config: PortfolioConfig): void {
+        if (
+            !Number.isFinite(config.initialCashBalance) ||
+            config.initialCashBalance < 0
+        ) {
+            throw new Error("Initial cash balance must be non-negative and finite.");
+        }
+
+        if (
+            !Number.isFinite(config.initialAssetBalance) ||
+            config.initialAssetBalance < 0
+        ) {
+            throw new Error("Initial asset balance must be non-negative and finite.");
+        }
+
+        if (
+            !Number.isFinite(config.initialAverageEntryPrice) ||
+            config.initialAverageEntryPrice < 0
+        ) {
+            throw new Error("Initial average entry price must be non-negative and finite.");
+        }
+
+        if (
+            !Number.isFinite(config.feeRate) ||
+            config.feeRate < 0 ||
+            config.feeRate > 1
+        ) {
+            throw new Error("Fee rate must be between 0 and 1.");
+        }
+
+        if (
+            config.initialAssetBalance > 0 &&
+            config.initialAverageEntryPrice <= 0
+        ) {
+            throw new Error(
+                "Average entry price must be positive when an initial asset balance exists."
+            );
+        }
+
+        if (
+            config.initialAssetBalance === 0 &&
+            config.initialAverageEntryPrice !== 0
+        ) {
+            throw new Error(
+                "Average entry price must be zero when initial asset balance is zero."
+            );
+        }
+    }
+
+    private validateFill(fill: VirtualFill): void {
+        if (
+            typeof fill.id !== "string" ||
+            fill.id.trim().length === 0
+        ) {
+            throw new Error("Fill ID must be a non-empty string.");
+        }
+
+        if (
+            typeof fill.orderId !== "string" ||
+            fill.orderId.trim().length === 0
+        ) {
+            throw new Error("Order ID must be a non-empty string.");
+        }
+
+        if (fill.side !== "BUY" && fill.side !== "SELL") {
+            throw new Error("Fill side must be BUY or SELL.");
+        }
+
+        if (!Number.isFinite(fill.price) || fill.price <= 0) {
+            throw new Error("Fill price must be a positive finite number.");
+        }
+
+        if (!Number.isFinite(fill.quantity) || fill.quantity <= 0) {
+            throw new Error("Fill quantity must be a positive finite number.");
+        }
+
+        if (!Number.isFinite(fill.timestamp) || fill.timestamp < 0) {
+            throw new Error("Fill timestamp must be non-negative and finite.");
+        }
+    }
+}
+
+
+==================================================
+FILE: src/portfolio/types.ts
+==================================================
+
+
+export interface PortfolioConfig {
+    initialCashBalance: number;
+    initialAssetBalance: number;
+    initialAverageEntryPrice: number;
+    feeRate: number;
+}
+
+export interface PortfolioState {
+    cashBalance: number;
+    assetBalance: number;
+    averageEntryPrice: number;
+    realizedPnL: number;
+    totalFees: number;
+    updatedAt: number;
+}
+
+export interface PortfolioSnapshot {
+    cashBalance: number;
+    assetBalance: number;
+    averageEntryPrice: number;
+    realizedPnL: number;
+    unrealizedPnL: number;
+    totalFees: number;
+    marketPrice: number;
+    marketValue: number;
+    totalEquity: number;
+}
+
+
+==================================================
+FILE: src/risk/risk-manager.ts
+==================================================
+
+import type { PortfolioSnapshot } from "../portfolio/types.js";
+import type {
+    RiskConfig,
+    RiskOrderRequest,
+    RiskDecision,
+    RiskState
+} from "./types.js";
+
+const BALANCE_EPSILON = 1e-10;
+
+export class RiskManager {
+    private readonly config: RiskConfig;
+    private readonly feeRate: number;
+    private state: RiskState;
+
+    constructor(
+        config: RiskConfig,
+        initialEquity: number,
+        feeRate: number = 0.001
+    ) {
+        this.validateConfig(config);
+
+        if (!Number.isFinite(initialEquity) || initialEquity <= 0) {
+            throw new Error(
+                "Initial equity must be a positive finite number."
+            );
+        }
+
+        this.validateFeeRate(feeRate);
+
+        this.config = { ...config };
+        this.feeRate = feeRate;
+
+        this.state = {
+            tradingHalted: false,
+            haltReason: null,
+            dailyStartingEquity: initialEquity,
+            currentEquity: initialEquity,
+            dailyLoss: 0
+        };
+    }
+
+    evaluateOrder(
+        order: RiskOrderRequest,
+        portfolio: PortfolioSnapshot,
+        reservedInventory: {
+            buyQuantity: number;
+            sellQuantity: number;
+        } = {
+            buyQuantity: 0,
+            sellQuantity: 0
+        },
+        reservedCash: number = 0
+    ): RiskDecision {
+        if (this.state.tradingHalted) {
+            return this.reject(
+                `Trading is halted: ${this.state.haltReason}`
+            );
+        }
+
+        if (
+            !Number.isFinite(portfolio.totalEquity) ||
+            portfolio.totalEquity < 0
+        ) {
+            return this.reject("Invalid portfolio snapshot.");
+        }
+
+        this.updateEquity(portfolio.totalEquity);
+
+        if (this.state.tradingHalted) {
+            return this.reject(
+                `Trading is halted: ${this.state.haltReason}`
+            );
+        }
+
+        if (order.side !== "BUY" && order.side !== "SELL") {
+            return this.reject("Invalid order side.");
+        }
+
+        if (
+            !Number.isFinite(order.price) ||
+            order.price <= 0
+        ) {
+            return this.reject(
+                "Order price must be positive and finite."
+            );
+        }
+
+        if (
+            !Number.isFinite(order.quantity) ||
+            order.quantity <= 0
+        ) {
+            return this.reject(
+                "Order quantity must be positive and finite."
+            );
+        }
+
+        if (
+            !Number.isFinite(portfolio.cashBalance) ||
+            portfolio.cashBalance < 0 ||
+            !Number.isFinite(portfolio.assetBalance) ||
+            portfolio.assetBalance < 0 ||
+            !Number.isFinite(portfolio.marketPrice) ||
+            portfolio.marketPrice <= 0 ||
+            !Number.isFinite(portfolio.marketValue) ||
+            portfolio.marketValue < 0
+        ) {
+            return this.reject("Invalid portfolio snapshot.");
+        }
+
+        if (
+            !Number.isFinite(reservedInventory.buyQuantity) ||
+            reservedInventory.buyQuantity < 0 ||
+            !Number.isFinite(reservedInventory.sellQuantity) ||
+            reservedInventory.sellQuantity < 0
+        ) {
+            return this.reject("Invalid reserved inventory.");
+        }
+
+        if (
+            !Number.isFinite(reservedCash) ||
+            reservedCash < 0
+        ) {
+            return this.reject("Invalid reserved cash.");
+        }
+
+        if (order.quantity > this.config.maxOrderQuantity) {
+            return this.reject(
+                "Order quantity exceeds the maximum allowed."
+            );
+        }
+
+        // Calculate worst-case inventory independently.
+        // BUY and SELL reservations must not offset each other.
+
+        const maximumProjectedInventory =
+            portfolio.assetBalance +
+            reservedInventory.buyQuantity +
+            (order.side === "BUY" ? order.quantity : 0);
+
+        const minimumProjectedInventory =
+            portfolio.assetBalance -
+            reservedInventory.sellQuantity -
+            (order.side === "SELL" ? order.quantity : 0);
+
+        if (minimumProjectedInventory < -BALANCE_EPSILON) {
+            return this.reject(
+                "Order would result in a negative inventory."
+            );
+        }
+
+        if (
+            maximumProjectedInventory >
+            this.config.maxInventory
+        ) {
+            return this.reject(
+                "Order would exceed the maximum inventory."
+            );
+        }
+
+        const projectedExposure =
+            maximumProjectedInventory * portfolio.marketPrice;
+
+        if (
+            projectedExposure >
+            this.config.maxPortfolioExposure
+        ) {
+            return this.reject(
+                "Order would exceed the maximum portfolio exposure."
+            );
+        }
+
+        // BUY orders reserve enough cash for the order and its fee.
+        // Existing BUY reservations are included to prevent
+        // multiple open orders from spending the same cash.
+
+        if (order.side === "BUY") {
+            const orderCost =
+                order.price *
+                order.quantity *
+                (1 + this.feeRate);
+
+            const totalRequiredCash = reservedCash + orderCost;
+
+            if (
+                !Number.isFinite(totalRequiredCash) ||
+                totalRequiredCash >
+                    portfolio.cashBalance + BALANCE_EPSILON
+            ) {
+                return this.reject(
+                    "Insufficient cash for order and existing reservations."
+                );
+            }
+        }
+
+        return {
+            approved: true,
+            reason: "Order approved."
+        };
+    }
+
+    updateEquity(currentEquity: number): void {
+        if (!Number.isFinite(currentEquity) || currentEquity < 0) {
+            throw new Error(
+                "Current equity must be non-negative and finite."
+            );
+        }
+
+        this.state.currentEquity = currentEquity;
+
+        this.state.dailyLoss = Math.max(
+            0,
+            this.state.dailyStartingEquity - currentEquity
+        );
+
+        if (this.state.dailyLoss >= this.config.maxDailyLoss) {
+            this.haltTrading("Maximum daily loss limit reached.");
+        }
+    }
+
+    haltTrading(reason: string): void {
+        if (
+            typeof reason !== "string" ||
+            reason.trim().length === 0
+        ) {
+            throw new Error("A non-empty halt reason is required.");
+        }
+
+        this.state.tradingHalted = true;
+        this.state.haltReason = reason;
+    }
+
+    resumeTrading(): void {
+        if (this.state.dailyLoss >= this.config.maxDailyLoss) {
+            throw new Error(
+                "Cannot resume trading while the daily loss limit is breached."
+            );
+        }
+
+        this.state.tradingHalted = false;
+        this.state.haltReason = null;
+    }
+
+    resetDailyBaseline(newStartingEquity: number): void {
+        if (
+            !Number.isFinite(newStartingEquity) ||
+            newStartingEquity <= 0
+        ) {
+            throw new Error(
+                "New starting equity must be positive and finite."
+            );
+        }
+
+        this.state.dailyStartingEquity = newStartingEquity;
+        this.state.currentEquity = newStartingEquity;
+        this.state.dailyLoss = 0;
+    }
+
+    getState(): RiskState {
+        return { ...this.state };
+    }
+
+    getFeeRate(): number {
+        return this.feeRate;
+    }
+
+    private reject(reason: string): RiskDecision {
+        return {
+            approved: false,
+            reason
+        };
+    }
+
+    private validateFeeRate(feeRate: number): void {
+        if (
+            !Number.isFinite(feeRate) ||
+            feeRate < 0 ||
+            feeRate >= 1
+        ) {
+            throw new Error(
+                "Fee rate must be finite and between 0 (inclusive) and 1 (exclusive)."
+            );
+        }
+    }
+
+    private validateConfig(config: RiskConfig): void {
+        if (
+            !Number.isFinite(config.maxInventory) ||
+            config.maxInventory <= 0
+        ) {
+            throw new Error(
+                "Maximum inventory must be positive and finite."
+            );
+        }
+
+        if (
+            !Number.isFinite(config.maxOrderQuantity) ||
+            config.maxOrderQuantity <= 0
+        ) {
+            throw new Error(
+                "Maximum order quantity must be positive and finite."
+            );
+        }
+
+        if (
+            !Number.isFinite(config.maxPortfolioExposure) ||
+            config.maxPortfolioExposure <= 0
+        ) {
+            throw new Error(
+                "Maximum portfolio exposure must be positive and finite."
+            );
+        }
+
+        if (
+            !Number.isFinite(config.maxDailyLoss) ||
+            config.maxDailyLoss <= 0
+        ) {
+            throw new Error(
+                "Maximum daily loss must be positive and finite."
+            );
+        }
+    }
+}
+
+
+==================================================
+FILE: src/risk/types.ts
+==================================================
+
+
+import type { OrderSide } from "../execution/order-types.js";
+
+export interface RiskConfig {
+    maxInventory: number;
+    maxOrderQuantity: number;
+    maxPortfolioExposure: number;
+    maxDailyLoss: number;
+    
+}
+
+export interface RiskOrderRequest {
+    side: OrderSide;
+    price: number;
+    quantity: number;
+}
+
+export interface RiskDecision {
+    approved: boolean;
+    reason: string;
+}
+
+export interface RiskState {
+    tradingHalted: boolean;
+    haltReason: string | null;
+    dailyStartingEquity: number;
+    currentEquity: number;
+    dailyLoss: number;
+}
+
+
+==================================================
+FILE: src/orderbook/order-book-sync.ts
+==================================================
+
+
+import { OrderBookProcessor } from "./order-book-processor.js";
+
+import type {
+    BinanceDepthEvent
+} from "../market-data/binance-depth-stream.js";
+
+import {
+    fetchOrderBookSnapshot,
+    convertBinanceSnapshot
+} from "../market-data/binance-snapshot.js";
+
+import type {
+    OrderBookSnapshot
+} from "./type.js";
+
+import {
+    connectToBinanceDepth
+} from "../market-data/binance-depth-stream.js";
+
+interface OrderBookSyncOptions {
+    maxSnapshotAttempts?: number;
+    retryDelayMs?: number;
+    maxReconnectAttempts?: number;
+    reconnectDelayMs?: number;
+    maxReconnectDelayMs?: number;
+}
+
+function isValidPriceLevel(level: unknown): boolean {
+    if (!Array.isArray(level) || level.length !== 2) {
+        return false;
+    }
+
+    const [price, quantity] = level;
+
+    if (
+        typeof price !== "string" ||
+        typeof quantity !== "string" ||
+        price.trim() === "" ||
+        quantity.trim() === ""
+    ) {
+        return false;
+    }
+
+    const numericPrice = Number(price);
+    const numericQuantity = Number(quantity);
+
+    return (
+        Number.isFinite(numericPrice) &&
+        numericPrice > 0 &&
+        Number.isFinite(numericQuantity) &&
+        numericQuantity >= 0
+    );
+}
+
+function isValidDepthEvent(
+    value: unknown
+): value is BinanceDepthEvent {
+    if (
+        typeof value !== "object" ||
+        value === null ||
+        Array.isArray(value)
+    ) {
+        return false;
+    }
+
+    const event = value as Record<string, unknown>;
+
+    if (event.e !== "depthUpdate") return false;
+    if (event.s !== "BTCUSDT") return false;
+
+    if (
+        typeof event.E !== "number" ||
+        !Number.isFinite(event.E)
+    ) {
+        return false;
+    }
+
+    if (
+        typeof event.U !== "number" ||
+        !Number.isSafeInteger(event.U) ||
+        event.U <= 0
+    ) {
+        return false;
+    }
+
+    if (
+        typeof event.u !== "number" ||
+        !Number.isSafeInteger(event.u) ||
+        event.u <= 0 ||
+        event.U > event.u
+    ) {
+        return false;
+    }
+
+    if (!Array.isArray(event.b) || !Array.isArray(event.a)) {
+        return false;
+    }
+
+    if (!event.b.every(isValidPriceLevel)) return false;
+    if (!event.a.every(isValidPriceLevel)) return false;
+
+    return true;
+}
+
+export class OrderBookSync {
+    private processor: OrderBookProcessor;
+
+    private eventBuffer: BinanceDepthEvent[] = [];
+
+    private lastUpdateId: number | null = null;
+
+    private ws: ReturnType<typeof connectToBinanceDepth> | null = null;
+
+    private isSynchronized = false;
+
+    private resyncInProgress = false;
+
+    private eventWaiter: (() => void) | null = null;
+
+    private readonly maxSnapshotAttempts: number;
+    private readonly retryDelayMs: number;
+
+    private readonly maxReconnectAttempts: number;
+    private readonly reconnectDelayMs: number;
+    private readonly maxReconnectDelayMs: number;
+
+    private reconnectAttempts = 0;
+
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    private stopped = false;
+
+    constructor(
+        processor: OrderBookProcessor,
+        options: OrderBookSyncOptions = {}
+    ) {
+        this.processor = processor;
+
+        this.maxSnapshotAttempts = options.maxSnapshotAttempts ?? 5;
+        this.retryDelayMs = options.retryDelayMs ?? 1000;
+
+        this.maxReconnectAttempts = options.maxReconnectAttempts ?? 10;
+        this.reconnectDelayMs = options.reconnectDelayMs ?? 1000;
+        this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30000;
+    }
+
+    async start(): Promise<void> {
+        if (this.stopped) {
+            throw new Error("OrderBookSync has been stopped");
+        }
+
+        this.connectWebSocket();
+
+        console.log("Starting order book synchronization...");
+
+        await this.synchronizeUntilReady();
+    }
+
+    // Create a WebSocket connection and register its listeners.
+    private connectWebSocket(): void {
+        if (this.stopped || this.ws !== null) {
+            return;
+        }
+
+        const socket = connectToBinanceDepth();
+
+        this.ws = socket;
+
+        socket.on("message", (data) => {
+            // Ignore messages from an old connection.
+            if (this.ws !== socket || this.stopped) {
+                return;
+            }
+
+            try {
+                const parsedMessage: unknown = JSON.parse(
+                    data.toString()
+                );
+
+                if (!isValidDepthEvent(parsedMessage)) {
+                    console.warn(
+                        "Ignoring invalid Binance depth event:",
+                        parsedMessage
+                    );
+                    return;
+                }
+
+                this.handleDepthEvent(parsedMessage);
+            } catch (error) {
+                console.error(
+                    "Unable to parse depth message:",
+                    error
+                );
+            }
+        });
+
+        socket.on("close", () => {
+            if (this.ws !== socket) {
+                return;
+            }
+
+            console.warn("Binance WebSocket disconnected.");
+
+            this.handleDisconnect(socket);
+        });
+
+        socket.on("error", (error: Error) => {
+            if (this.ws !== socket) {
+                return;
+            }
+
+            console.error("Binance WebSocket error:", error.message);
+
+            this.handleDisconnect(socket);
+
+            // Ask the failed socket to close.
+            socket.close();
+        });
+
+        console.log("WebSocket connection created.");
+    }
+
+    // Mark the book as unreliable and schedule reconnection.
+    private handleDisconnect(
+        socket: ReturnType<typeof connectToBinanceDepth>
+    ): void {
+        if (this.ws !== socket || this.stopped) {
+            return;
+        }
+
+        this.ws = null;
+
+        this.isSynchronized = false;
+
+        // Events from the disconnected stream must not be reused.
+        this.eventBuffer = [];
+
+        // Wake an existing synchronization loop if it is waiting.
+        this.notifyEventArrival();
+
+        this.scheduleReconnect();
+    }
+
+    // Calculate an increasing reconnect delay.
+    private getReconnectDelay(): number {
+        const exponentialDelay =
+            this.reconnectDelayMs *
+            2 ** (this.reconnectAttempts - 1);
+
+        return Math.min(
+            exponentialDelay,
+            this.maxReconnectDelayMs
+        );
+    }
+
+    // Schedule only one reconnection attempt at a time.
+    private scheduleReconnect(): void {
+        if (
+            this.stopped ||
+            this.reconnectTimer !== null
+        ) {
+            return;
+        }
+
+        if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+            console.error(
+                "Maximum WebSocket reconnection attempts reached."
+            );
+            return;
+        }
+
+        this.reconnectAttempts++;
+
+        const delay = this.getReconnectDelay();
+
+        console.log(
+            `Reconnecting in ${delay}ms. Attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts}`
+        );
+
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+
+            if (this.stopped) {
+                return;
+            }
+
+            try {
+                this.connectWebSocket();
+
+                // Start synchronization using the new stream.
+                void this.synchronizeUntilReady().catch(
+                    (error: unknown) => {
+                        console.error(
+                            "Resynchronization after reconnect failed:",
+                            error
+                        );
+                    }
+                );
+            } catch (error) {
+                console.error(
+                    "Unable to create WebSocket connection:",
+                    error
+                );
+
+                this.scheduleReconnect();
+            }
+        }, delay);
+    }
+
+    // Explicitly stop the stream and cancel pending reconnections.
+    stop(): void {
+        this.stopped = true;
+
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+
+        const socket = this.ws;
+
+        this.ws = null;
+
+        if (socket) {
+            socket.removeAllListeners();
+            socket.close();
+        }
+
+        this.isSynchronized = false;
+        this.eventBuffer = [];
+
+        this.notifyEventArrival();
+
+        console.log("OrderBookSync stopped.");
+    }
+
+    private handleDepthEvent(event: BinanceDepthEvent): void {
+        if (!this.isSynchronized) {
+            this.eventBuffer.push(event);
+            this.notifyEventArrival();
+            return;
+        }
+
+        const result = this.processDepthEvent(event);
+
+        if (result === "gap") {
+            console.warn("Update gap detected. Resynchronizing...");
+
+            this.isSynchronized = false;
+            this.eventBuffer.push(event);
+
+            void this.synchronizeUntilReady().catch(
+                (error: unknown) => {
+                    console.error(
+                        "Background resynchronization failed:",
+                        error
+                    );
+                }
+            );
+        }
+    }
+
+    private notifyEventArrival(): void {
+        if (this.eventWaiter) {
+            const resolve = this.eventWaiter;
+            this.eventWaiter = null;
+            resolve();
+        }
+    }
+
+    private waitForNextEvent(): Promise<void> {
+        if (
+            this.eventBuffer.length > 0 ||
+            this.stopped
+        ) {
+            return Promise.resolve();
+        }
+
+        return new Promise((resolve) => {
+            this.eventWaiter = resolve;
+        });
+    }
+
+    private delay(): Promise<void> {
+        return new Promise((resolve) => {
+            setTimeout(resolve, this.retryDelayMs);
+        });
+    }
+
+    private async fetchSnapshot(): Promise<OrderBookSnapshot> {
+        const rawSnapshot = await fetchOrderBookSnapshot();
+
+        return convertBinanceSnapshot(rawSnapshot);
+    }
+
+    private initializeSnapshot(snapshot: OrderBookSnapshot): void {
+        this.processor.initializeFromSnapshot(snapshot);
+        this.lastUpdateId = snapshot.lastUpdateId;
+    }
+
+    private discardOutdatedEvents(snapshotLastUpdateId: number): void {
+        this.eventBuffer = this.eventBuffer.filter(
+            (event) => event.u > snapshotLastUpdateId
+        );
+    }
+
+    private findFirstValidEvent(snapshotLastUpdateId: number): number {
+        return this.eventBuffer.findIndex((event) => {
+            return (
+                event.U <= snapshotLastUpdateId + 1 &&
+                snapshotLastUpdateId + 1 <= event.u
+            );
+        });
+    }
+
+    private applyDepthEvent(event: BinanceDepthEvent): void {
+        for (const [price, quantity] of event.b) {
+            this.processor.updateBid(
+                Number(price),
+                Number(quantity)
+            );
+        }
+
+        for (const [price, quantity] of event.a) {
+            this.processor.updateAsk(
+                Number(price),
+                Number(quantity)
+            );
+        }
+
+        this.lastUpdateId = event.u;
+    }
+
+    private processDepthEvent(
+        event: BinanceDepthEvent
+    ): "applied" | "stale" | "gap" {
+        if (this.lastUpdateId === null) {
+            throw new Error("Order book is not initialized");
+        }
+
+        if (event.u <= this.lastUpdateId) {
+            return "stale";
+        }
+
+        if (event.U > this.lastUpdateId + 1) {
+            return "gap";
+        }
+
+        this.applyDepthEvent(event);
+
+        return "applied";
+    }
+
+    private async synchronizeUntilReady(): Promise<void> {
+        if (
+            this.resyncInProgress ||
+            this.stopped
+        ) {
+            return;
+        }
+
+        this.resyncInProgress = true;
+
+        try {
+            while (!this.isSynchronized && !this.stopped) {
+                await this.waitForNextEvent();
+
+                if (this.stopped) {
+                    return;
+                }
+
+                let attempts = 0;
+
+                while (
+                    !this.isSynchronized &&
+                    !this.stopped &&
+                    attempts < this.maxSnapshotAttempts
+                ) {
+                    attempts++;
+
+                    let snapshot: OrderBookSnapshot;
+
+                    try {
+                        snapshot = await this.fetchSnapshot();
+                    } catch (error) {
+                        console.error(
+                            `Snapshot request failed (attempt ${attempts}/${this.maxSnapshotAttempts}):`,
+                            error
+                        );
+
+                        if (attempts >= this.maxSnapshotAttempts) {
+                            throw error;
+                        }
+
+                        await this.delay();
+                        continue;
+                    }
+
+                    if (this.stopped) {
+                        return;
+                    }
+
+                    if (this.eventBuffer.length === 0) {
+                        break;
+                    }
+
+                    const firstEvent = this.eventBuffer[0];
+
+                    if (!firstEvent) {
+                        break;
+                    }
+
+                    if (snapshot.lastUpdateId < firstEvent.U) {
+                        console.log("Snapshot too old. Retrying...");
+
+                        if (attempts >= this.maxSnapshotAttempts) {
+                            throw new Error(
+                                "Unable to obtain a recent enough snapshot"
+                            );
+                        }
+
+                        await this.delay();
+                        continue;
+                    }
+
+                    this.discardOutdatedEvents(snapshot.lastUpdateId);
+
+                    if (this.eventBuffer.length === 0) {
+                        break;
+                    }
+
+                    const firstValidIndex =
+                        this.findFirstValidEvent(snapshot.lastUpdateId);
+
+                    if (firstValidIndex === -1) {
+                        console.log(
+                            "No bridging event found. Retrying..."
+                        );
+
+                        if (attempts >= this.maxSnapshotAttempts) {
+                            throw new Error(
+                                "Unable to find a bridging depth event"
+                            );
+                        }
+
+                        await this.delay();
+                        continue;
+                    }
+
+                    this.initializeSnapshot(snapshot);
+
+                    this.eventBuffer.splice(0, firstValidIndex);
+
+                    const eventsToApply = this.eventBuffer.splice(0);
+
+                    let gapDetected = false;
+
+                    for (let i = 0; i < eventsToApply.length; i++) {
+                        const event = eventsToApply[i];
+
+                        if (!event) {
+                            continue;
+                        }
+
+                        const result = this.processDepthEvent(event);
+
+                        if (result === "gap") {
+                            this.eventBuffer.unshift(
+                                ...eventsToApply.slice(i)
+                            );
+
+                            gapDetected = true;
+
+                            console.warn("Gap found in buffered events.");
+
+                            break;
+                        }
+                    }
+
+                    if (gapDetected) {
+                        break;
+                    }
+
+                    this.isSynchronized = true;
+                    this.reconnectAttempts = 0;
+
+                    console.log("Order book synchronized successfully!");
+                    console.log("Latest update ID:", this.lastUpdateId);
+                }
+
+                if (
+                    !this.isSynchronized &&
+                    !this.stopped &&
+                    attempts >= this.maxSnapshotAttempts
+                ) {
+                    throw new Error(
+                        `Snapshot synchronization failed after ${this.maxSnapshotAttempts} attempts`
+                    );
+                }
+            }
+        } finally {
+            this.resyncInProgress = false;
+        }
+    }
+}
+
+
+==================================================
+FILE: tests/execution-portfolio-integration.test.ts
+==================================================
+
+
+import { describe, expect, it } from "vitest";
+
+import { VirtualOrderManager } from "../src/execution/virtual-order-manager.js";
+import { VirtualMatchingEngine } from "../src/execution/virtual-matching-engine.js";
+import { VirtualExecutionEngine } from "../src/execution/virtual-execution-engine.js";
+import { PortfolioManager } from "../src/portfolio/portfolio-manager.js";
+
+describe("Execution and Portfolio Integration", () => {
+    it("should update portfolio balances after a BUY fill", () => {
+        const orderManager = new VirtualOrderManager();
+        const matchingEngine = new VirtualMatchingEngine();
+
+        const executionEngine = new VirtualExecutionEngine(
+            orderManager,
+            matchingEngine
+        );
+
+        const portfolio = new PortfolioManager({
+            initialCashBalance: 10_000,
+            initialAssetBalance: 0.05,
+            initialAverageEntryPrice: 47_000,
+            feeRate: 0.001
+        });
+
+        // Create a BUY order at $47,000.
+        orderManager.createOrder({
+            side: "BUY",
+            price: 47_000,
+            quantity: 0.001
+        });
+
+        // A SELL-aggressor trade at $46,990 can match our BUY order.
+        const fills = executionEngine.processTrade({
+            price: 46_990,
+            quantity: 0.001,
+            aggressorSide: "SELL",
+            timestamp: 1_700_000_000_000
+        });
+
+        expect(fills).toHaveLength(1);
+
+        // Pass the generated fill to the portfolio manager.
+        for (const fill of fills) {
+            portfolio.processFill(fill);
+        }
+
+        const state = portfolio.getState();
+
+        expect(state.assetBalance).toBeCloseTo(0.051);
+        expect(state.cashBalance).toBeCloseTo(9_952.953);
+        expect(state.totalFees).toBeCloseTo(0.047);
+    });
+
+    it("should update portfolio balances after a SELL fill", () => {
+        const orderManager = new VirtualOrderManager();
+        const matchingEngine = new VirtualMatchingEngine();
+
+        const executionEngine = new VirtualExecutionEngine(
+            orderManager,
+            matchingEngine
+        );
+
+        const portfolio = new PortfolioManager({
+            initialCashBalance: 10_000,
+            initialAssetBalance: 0.05,
+            initialAverageEntryPrice: 47_000,
+            feeRate: 0.001
+        });
+
+        // Create a SELL order at $47,100.
+        orderManager.createOrder({
+            side: "SELL",
+            price: 47_100,
+            quantity: 0.001
+        });
+
+        // A BUY-aggressor trade at $47,110 can match our SELL order.
+        const fills = executionEngine.processTrade({
+            price: 47_110,
+            quantity: 0.001,
+            aggressorSide: "BUY",
+            timestamp: 1_700_000_000_000
+        });
+
+        expect(fills).toHaveLength(1);
+
+        for (const fill of fills) {
+            portfolio.processFill(fill);
+        }
+
+        const state = portfolio.getState();
+
+        expect(state.assetBalance).toBeCloseTo(0.049);
+        expect(state.cashBalance).toBeCloseTo(10_047.0529);
+        expect(state.realizedPnL).toBeCloseTo(0.0529);
+    });
+});

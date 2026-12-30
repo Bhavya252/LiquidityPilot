@@ -292,4 +292,97 @@ describe("PortfolioManager", () => {
             );
         });
     });
+
+
+    describe("batch processing and checkpoints", () => {
+        it("should rollback all portfolio changes when a batch fails", () => {
+            const portfolio = new PortfolioManager(defaultConfig);
+
+            const validFill = createFill({
+                id: "valid-fill",
+                price: 47_000,
+                quantity: 0.001,
+            });
+
+            const invalidFill = createFill({
+                id: "invalid-fill",
+                side: "SELL",
+                price: 49_000,
+                quantity: 0.002,
+            });
+
+            expect(() =>
+                portfolio.processFills([validFill, invalidFill])
+            ).toThrow("Insufficient asset balance");
+
+            const state = portfolio.getState();
+
+            expect(state.cashBalance).toBe(10_000);
+            expect(state.assetBalance).toBe(0);
+            expect(state.totalFees).toBe(0);
+
+            // The valid fill should also be rolled back from duplicate tracking.
+            expect(() => portfolio.processFill(validFill)).not.toThrow();
+        });
+
+        it("should restore portfolio state and processed fill IDs from a checkpoint", () => {
+            const portfolio = new PortfolioManager(defaultConfig);
+
+            const firstFill = createFill({
+                id: "checkpoint-fill-1",
+            });
+
+            portfolio.processFill(firstFill);
+
+            const checkpoint = portfolio.createCheckpoint();
+
+            portfolio.processFill(
+                createFill({
+                    id: "checkpoint-fill-2",
+                    price: 48_000,
+                })
+            );
+
+            portfolio.restoreCheckpoint(checkpoint);
+
+            const restoredState = portfolio.getState();
+
+            expect(restoredState.assetBalance).toBeCloseTo(0.001);
+            expect(restoredState.cashBalance).toBeCloseTo(9_952.953);
+            expect(restoredState.totalFees).toBeCloseTo(0.047);
+
+            expect(() =>
+                portfolio.processFill(firstFill)
+            ).toThrow("already been processed");
+        });
+
+
+it("should process multiple valid fills in a batch", () => {
+    const portfolio = new PortfolioManager(defaultConfig);
+
+    const fills = [
+        createFill({
+            id: "batch-fill-1",
+            side: "BUY",
+            price: 47_000,
+            quantity: 0.001
+        }),
+        createFill({
+            id: "batch-fill-2",
+            side: "BUY",
+            price: 48_000,
+            quantity: 0.001
+        })
+    ];
+
+    const state = portfolio.processFills(fills);
+
+    expect(state.assetBalance).toBeCloseTo(0.002);
+    expect(state.cashBalance).toBeCloseTo(9_904.905);
+    expect(state.averageEntryPrice).toBeCloseTo(47_547.5);
+    expect(state.totalFees).toBeCloseTo(0.095);
+});
+
+    });
+
 });

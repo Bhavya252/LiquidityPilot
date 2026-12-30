@@ -19,6 +19,9 @@ import type {
 export class StrategyExecutionCoordinator {
     private lastMidPrice: number | null = null;
 
+    // Serialize every operation that can change orders or execution state.
+    private executionQueue: Promise<void> = Promise.resolve();
+
     constructor(
         private readonly strategy: MarketMakingStrategy,
         private readonly orderManager: VirtualOrderManager,
@@ -59,7 +62,18 @@ export class StrategyExecutionCoordinator {
         buyOrder: VirtualOrder | null;
         sellOrder: VirtualOrder | null;
     }> {
-        // Save the current order state in case database persistence fails.
+        return this.runExclusive(() =>
+            this.executeQuoteUpdate(midPrice, currentInventory)
+        );
+    }
+
+    private async executeQuoteUpdate(
+        midPrice: number,
+        currentInventory: number
+    ): Promise<{
+        buyOrder: VirtualOrder | null;
+        sellOrder: VirtualOrder | null;
+    }> {
         const orderCheckpoint = this.orderManager.createCheckpoint();
 
         const cancelledOrders: VirtualOrder[] = [];
@@ -89,7 +103,6 @@ export class StrategyExecutionCoordinator {
                 newOrders
             );
 
-            // Persist both sides of the quote in one database transaction.
             await this.persistenceService.persistOrderChanges(
                 this.simulationId,
                 cancelledOrders,
@@ -98,7 +111,6 @@ export class StrategyExecutionCoordinator {
 
             return { buyOrder, sellOrder };
         } catch (error) {
-            // Restore in-memory orders if persistence or quote processing fails.
             this.orderManager.restoreCheckpoint(orderCheckpoint);
             throw error;
         }
@@ -107,35 +119,54 @@ export class StrategyExecutionCoordinator {
     async processTrade(
         trade: MarketTrade
     ): Promise<VirtualFill[]> {
-        return this.executionEngine.processTrade(
-            trade,
-            async (fills, updatedOrders) => {
-                if (fills.length === 0) {
-                    return;
-                }
-
-                const portfolioCheckpoint =
-                    this.portfolioManager?.createCheckpoint();
-
-                try {
-                    this.portfolioManager?.processFills(fills);
-
-                    await this.persistenceService.persistExecution(
-                        this.simulationId,
-                        fills,
-                        updatedOrders
-                    );
-                } catch (error) {
-                    if (portfolioCheckpoint) {
-                        this.portfolioManager?.restoreCheckpoint(
-                            portfolioCheckpoint
-                        );
+        return this.runExclusive(() =>
+            this.executionEngine.processTrade(
+                trade,
+                async (fills, updatedOrders) => {
+                    if (fills.length === 0) {
+                        return;
                     }
 
-                    throw error;
+                    const portfolioCheckpoint =
+                        this.portfolioManager?.createCheckpoint();
+
+                    try {
+                        this.portfolioManager?.processFills(fills);
+
+                        await this.persistenceService.persistExecution(
+                            this.simulationId,
+                            fills,
+                            updatedOrders
+                        );
+                    } catch (error) {
+                        if (portfolioCheckpoint) {
+                            this.portfolioManager?.restoreCheckpoint(
+                                portfolioCheckpoint
+                            );
+                        }
+
+                        throw error;
+                    }
                 }
-            }
+            )
         );
+    }
+
+    /**
+     * Quote updates and trade processing share this queue.
+     * Each operation completes its database persistence before
+     * the next operation begins.
+     */
+    private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+        const task = this.executionQueue.then(operation);
+
+        // Keep the queue usable even if an operation fails.
+        this.executionQueue = task.then(
+            () => undefined,
+            () => undefined
+        );
+
+        return task;
     }
 
     getAllOrders(): VirtualOrder[] {
@@ -185,7 +216,6 @@ export class StrategyExecutionCoordinator {
             }
         }
 
-        // Evaluate the replacement before cancelling existing orders.
         if (this.portfolioManager && this.riskManager) {
             if (this.lastMidPrice === null) {
                 throw new Error(
@@ -217,7 +247,6 @@ export class StrategyExecutionCoordinator {
             }
         }
 
-        // Record cancelled orders so their updated states can be persisted.
         for (const order of activeOrders) {
             const cancelledOrder =
                 this.orderManager.cancelOrder(order.id);
@@ -225,7 +254,6 @@ export class StrategyExecutionCoordinator {
             cancelledOrders.push(cancelledOrder);
         }
 
-        // Create and record the replacement order.
         const createdOrder = this.orderManager.createOrder({
             side,
             price,
