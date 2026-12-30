@@ -120,4 +120,8 @@ export class VirtualExecutionEngine {
             throw new Error("Invalid market trade.");
         }
     }
+
+    restoreFills(fills: VirtualFill[]): void {
+        this.fills = fills.map(fill => ({ ...fill }));
+    }
 }

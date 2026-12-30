@@ -1,35 +1,31 @@
-
 import type { PoolClient } from "pg";
 
-import type {
-    VirtualOrder,
-    OrderStatus
-} from "../../execution/order-types.js";
+import type { VirtualOrder, OrderStatus } from "../../execution/order-types.js";
 
 export enum OrderSide {
-    BUY = "BUY",
-    SELL = "SELL"
+  BUY = "BUY",
+  SELL = "SELL",
 }
 
 export interface OrderRecord {
-    id: string;
-    simulation_id: string;
-    side: OrderSide;
-    price: string;
-    quantity: string;
-    filled_quantity: string;
-    status: OrderStatus;
-    created_at: Date;
-    updated_at: Date;
+  id: string;
+  simulation_id: string;
+  side: OrderSide;
+  price: string;
+  quantity: string;
+  filled_quantity: string;
+  status: OrderStatus;
+  created_at: Date;
+  updated_at: Date;
 }
 
 export class OrderRepository {
-    async createOrder(
-        order: VirtualOrder,
-        simulationId: string,
-        client: PoolClient
-    ): Promise<OrderRecord> {
-        const query = `
+  async createOrder(
+    order: VirtualOrder,
+    simulationId: string,
+    client: PoolClient,
+  ): Promise<OrderRecord> {
+    const query = `
             INSERT INTO orders (
                 id,
                 simulation_id,
@@ -45,82 +41,137 @@ export class OrderRepository {
             RETURNING *;
         `;
 
-        const values = [
-            order.id,
-            simulationId,
-            order.side,
-            order.price,
-            order.quantity,
-            order.filledQuantity,
-            order.status,
-            new Date(order.createdAt),
-            new Date(order.updatedAt)
-        ];
+    const values = [
+      order.id,
+      simulationId,
+      order.side,
+      order.price,
+      order.quantity,
+      order.filledQuantity,
+      order.status,
+      new Date(order.createdAt),
+      new Date(order.updatedAt),
+    ];
 
-        const result = await client.query<OrderRecord>(
-            query,
-            values
-        );
+    const result = await client.query<OrderRecord>(query, values);
 
-        const savedOrder = result.rows[0];
+    const savedOrder = result.rows[0];
 
-        if (!savedOrder) {
-            throw new Error("Failed to create order.");
-        }
-
-        return savedOrder;
+    if (!savedOrder) {
+      throw new Error("Failed to create order.");
     }
 
-    async findById(
-        id: string,
-        client: PoolClient
-    ): Promise<OrderRecord | null> {
-        const query = `
+    return savedOrder;
+  }
+
+  async findById(id: string, client: PoolClient): Promise<OrderRecord | null> {
+    const query = `
             SELECT *
             FROM orders
             WHERE id = $1;
         `;
 
-        const result = await client.query<OrderRecord>(
-            query,
-            [id]
-        );
+    const result = await client.query<OrderRecord>(query, [id]);
 
-        return result.rows[0] ?? null;
+    return result.rows[0] ?? null;
+  }
+
+  async updateOrder(
+    order: VirtualOrder,
+    simulationId: string,
+    client: PoolClient,
+  ): Promise<OrderRecord> {
+    const query = `
+        UPDATE orders
+        SET filled_quantity = $1,
+            status = $2,
+            updated_at = $3
+        WHERE id = $4
+          AND simulation_id = $5
+        RETURNING *;
+    `;
+
+    const values = [
+      order.filledQuantity,
+      order.status,
+      new Date(order.updatedAt),
+      order.id,
+      simulationId,
+    ];
+
+    const result = await client.query<OrderRecord>(query, values);
+
+    const updatedOrder = result.rows[0];
+
+    if (!updatedOrder) {
+      throw new Error(
+        `Order ${order.id} was not found in simulation ${simulationId}.`,
+      );
     }
 
-    async updateOrder(
-        order: VirtualOrder,
-        client: PoolClient
-    ): Promise<OrderRecord> {
-        const query = `
-            UPDATE orders
-            SET filled_quantity = $1,
-                status = $2,
-                updated_at = $3
-            WHERE id = $4
-            RETURNING *;
-        `;
+    return updatedOrder;
+  }
 
-        const values = [
-            order.filledQuantity,
-            order.status,
-            new Date(order.updatedAt),
-            order.id
-        ];
+  async findBySimulationId(
+    simulationId: string,
+    client: PoolClient,
+  ): Promise<OrderRecord[]> {
+    const query = `
+        SELECT *
+        FROM orders
+        WHERE simulation_id = $1
+        ORDER BY created_at ASC;
+    `;
 
-        const result = await client.query<OrderRecord>(
-            query,
-            values
-        );
+    const result = await client.query<OrderRecord>(query, [simulationId]);
 
-        const updatedOrder = result.rows[0];
+    return result.rows;
+  }
 
-        if (!updatedOrder) {
-            throw new Error("Order not found in database.");
-        }
+  async cancelOrder(
+  orderId: string,
+  simulationId: string,
+  updatedAt: number,
+  client: PoolClient,
+): Promise<OrderRecord> {
+  const result = await client.query<OrderRecord>(
+    `
+      UPDATE orders
+      SET status = 'CANCELLED',
+          updated_at = $1
+      WHERE id = $2
+        AND simulation_id = $3
+        AND status IN ('OPEN', 'PARTIALLY_FILLED')
+      RETURNING *;
+    `,
+    [new Date(updatedAt), orderId, simulationId],
+  );
 
-        return updatedOrder;
-    }
+  if (result.rows[0]) {
+    return result.rows[0];
+  }
+
+  const existing = await client.query<OrderRecord>(
+    `
+      SELECT *
+      FROM orders
+      WHERE id = $1 AND simulation_id = $2;
+    `,
+    [orderId, simulationId],
+  );
+
+  const order = existing.rows[0];
+
+  if (!order) {
+    throw new Error(
+      `Order ${orderId} was not found in simulation ${simulationId}.`,
+    );
+  }
+
+  if (order.status === 'FILLED' || order.status === 'CANCELLED') {
+    return order;
+  }
+
+  throw new Error(`Could not cancel order ${orderId}: unexpected status.`);
 }
-
+}

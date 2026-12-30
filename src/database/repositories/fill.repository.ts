@@ -51,4 +51,27 @@ export class FillRepository {
 
         return savedFill;
     }
+
+    async findByOrderIds(
+    orderIds: string[],
+    client: PoolClient
+): Promise<FillRecord[]> {
+    if (orderIds.length === 0) {
+        return [];
+    }
+
+    const query = `
+        SELECT *
+        FROM fills
+        WHERE order_id = ANY($1::uuid[])
+        ORDER BY executed_at ASC, id ASC;
+    `;
+
+    const result = await client.query<FillRecord>(
+        query,
+        [orderIds]
+    );
+
+    return result.rows;
+}
 }

@@ -320,4 +320,33 @@ export class RiskManager {
             );
         }
     }
+
+    createCheckpoint(): RiskState {
+        return { ...this.state };
+    }
+
+    restoreCheckpoint(checkpoint: RiskState): void {
+    if (
+        !Number.isFinite(checkpoint.dailyStartingEquity) ||
+        checkpoint.dailyStartingEquity <= 0 ||
+        !Number.isFinite(checkpoint.currentEquity) ||
+        checkpoint.currentEquity < 0 ||
+        !Number.isFinite(checkpoint.dailyLoss) ||
+        checkpoint.dailyLoss < 0
+    ) {
+        throw new Error("Invalid risk checkpoint.");
+    }
+
+    if (
+        typeof checkpoint.tradingHalted !== "boolean" ||
+        (
+            checkpoint.haltReason !== null &&
+            typeof checkpoint.haltReason !== "string"
+        )
+    ) {
+        throw new Error("Invalid risk checkpoint.");
+    }
+
+        this.state = { ...checkpoint };
+    }
 }
