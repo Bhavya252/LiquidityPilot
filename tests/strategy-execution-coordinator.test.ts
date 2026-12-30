@@ -15,6 +15,8 @@ import type {
     VirtualOrder
 } from "../src/execution/order-types.js";
 
+import { PortfolioManager } from "../src/portfolio/portfolio-manager.js";
+import type { RiskManager } from "../src/risk/risk-manager.js";
 import type { ExecutionPersistenceService } from "../src/database/services/execution-persistence.service.js";
 
 // Mock persistence: these unit tests should not access PostgreSQL.
@@ -483,4 +485,66 @@ describe("StrategyExecutionCoordinator", () => {
         expect(orderManager.getOrder(buyOrder.id)?.status).toBe("FILLED");
         expect(recoveringCoordinator.getAllFills()).toHaveLength(1);
     });
+
+
+it("should restore portfolio when execution persistence fails", async () => {
+    const portfolio = new PortfolioManager({
+        initialCashBalance: 1_000,
+        initialAssetBalance: 0,
+        initialAverageEntryPrice: 0,
+        feeRate: 0.001
+    });
+
+    const order = orderManager.createOrder({
+        side: "BUY",
+        price: 100,
+        quantity: 0.001
+    });
+
+    const initialPortfolio = portfolio.getState();
+
+    const failingPersistenceService = {
+        persistOrderChanges: async () => {},
+        persistExecution: async () => {
+            throw new Error("Database persistence failed.");
+        }
+    } as unknown as ExecutionPersistenceService;
+
+    // RiskManager is required alongside PortfolioManager
+    // by the coordinator constructor. It isn't used in this test.
+    const riskManager = {} as RiskManager;
+
+    const testCoordinator = new StrategyExecutionCoordinator(
+        new MarketMakingStrategy(strategyConfig, inventoryConfig),
+        orderManager,
+        executionEngine,
+        "test-simulation-id",
+        failingPersistenceService,
+        0.5,
+        portfolio,
+        riskManager
+    );
+
+    const trade: MarketTrade = {
+        price: 99,
+        quantity: 0.001,
+        aggressorSide: "SELL",
+        timestamp: Date.now()
+    };
+
+    await expect(
+        testCoordinator.processTrade(trade)
+    ).rejects.toThrow("Database persistence failed.");
+
+    // Portfolio must return to its original state.
+    expect(portfolio.getState()).toEqual(initialPortfolio);
+
+    // Order must not be committed.
+    expect(orderManager.getOrder(order.id)?.status).toBe("OPEN");
+    expect(orderManager.getOrder(order.id)?.filledQuantity).toBe(0);
+
+    // Execution engine must not record the fill.
+    expect(executionEngine.getAllFills()).toHaveLength(0);
+});
+
 });

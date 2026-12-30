@@ -7,6 +7,16 @@ import type {
     MarketTrade
 } from "./order-types.js";
 
+const QUANTITY_PRECISION = 100_000_000;
+
+function toUnits(quantity: number): number {
+    return Math.round(quantity * QUANTITY_PRECISION);
+}
+
+function fromUnits(units: number): number {
+    return units / QUANTITY_PRECISION;
+}
+
 export class VirtualMatchingEngine {
 
     matchTrade(
@@ -48,34 +58,52 @@ export class VirtualMatchingEngine {
             return null;
         }
 
-        // Calculate how much quantity can be filled.
-        const fillQuantity = Math.min(
-            order.remainingQuantity,
-            trade.quantity
+        // Convert quantities into integer units to avoid
+        // floating-point inconsistencies during calculations.
+        const totalUnits = toUnits(order.quantity);
+        const filledUnits = toUnits(order.filledQuantity);
+        const tradeUnits = toUnits(trade.quantity);
+
+        // Calculate the actual remaining order quantity.
+        const remainingOrderUnits = Math.max(
+            0,
+            totalUnits - filledUnits
         );
 
-        if (fillQuantity <= 0) {
+        // Calculate the quantity available for this fill.
+        const fillUnits = Math.min(
+            remainingOrderUnits,
+            tradeUnits
+        );
+
+        if (fillUnits <= 0) {
             return null;
         }
 
-        // Update order quantities.
-        order.filledQuantity = Number(
-        (order.filledQuantity + fillQuantity).toFixed(8)
+        // Calculate updated order quantities.
+        const updatedFilledUnits = filledUnits + fillUnits;
+
+        const updatedRemainingUnits = Math.max(
+            0,
+            totalUnits - updatedFilledUnits
         );
 
-        order.remainingQuantity = Number(
-        (order.quantity - order.filledQuantity).toFixed(8)
-        );
+        // Convert quantities back into decimal numbers.
+        const fillQuantity = fromUnits(fillUnits);
+
+        order.filledQuantity = fromUnits(updatedFilledUnits);
+        order.remainingQuantity = fromUnits(updatedRemainingUnits);
 
         // Update order status.
         order.status =
-            order.remainingQuantity === 0
+            updatedRemainingUnits === 0
                 ? "FILLED"
                 : "PARTIALLY_FILLED";
 
         order.updatedAt = Date.now();
 
-        // Create a fill record.
+        // Create a fill record using the exact same
+        // rounded quantity applied to the order.
         const fill: VirtualFill = {
             id: randomUUID(),
             orderId: order.id,

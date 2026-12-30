@@ -53,6 +53,10 @@ export function connectToBinance(
                 timestamp: event.T
             };
 
+            console.log("[BINANCE TRADE RECEIVED]", trade);
+
+
+
             onTrade(trade);
 
         } catch (error) {

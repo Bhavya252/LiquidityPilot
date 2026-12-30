@@ -1,6 +1,7 @@
 
 import WebSocket from "ws";
 
+
 import { connectToBinance } from "./market-data/binance-trade-stream.js";
 import {
   connectToBinanceBookTicker,
@@ -25,7 +26,10 @@ import type { RiskState } from "./risk/types.js";
 import { SimulationRepository } from "./database/repositories/simulation.repository.js";
 import type { Simulation } from "./database/repositories/simulation.repository.js";
 
-import { ExecutionPersistenceService } from "./database/services/execution-persistence.service.js";
+import {
+  ExecutionPersistenceService,
+  ExecutionPersistenceError,
+} from "./database/services/execution-persistence.service.js";
 import { SimulationRecoveryService } from "./database/services/simulation-recovery.service.js";
 import { RiskStatePersistenceService } from "./database/services/risk-state-persistence.service.js";
 import { SimulationLifecycleService } from "./database/services/simulation-lifecycle.service.js";
@@ -69,6 +73,8 @@ async function main(): Promise<void> {
   let flushRiskPersistence: () => Promise<void> = async () => {};
   let activeSimulationId: string | null = null;
   let lifecycleService: SimulationLifecycleService | null = null;
+  let riskPersistenceFailed = false;
+  let executionPersistenceFailed = false;
 
   const closeSocket = async (
     socket: WebSocket | null,
@@ -188,6 +194,7 @@ const shutdown = (reason: string): Promise<void> => {
 
     if (
       isGracefulSignal &&
+      !riskPersistenceFailed &&
       simulationIdToStop &&
       lifecycleServiceForShutdown
     ) {
@@ -458,10 +465,16 @@ const handleShutdownSignal = (signal: "SIGINT" | "SIGTERM"): void => {
       riskManager.restoreCheckpoint(recoveredRiskState);
     }
 
-    // Serialize risk-state writes.
+    // Serialize risk-state writes and fail closed if persistence fails.
     let riskPersistenceQueue: Promise<void> = Promise.resolve();
 
     const persistRiskState = (): Promise<void> => {
+      if (riskPersistenceFailed) {
+        return Promise.reject(
+          new Error("Risk-state persistence has already failed."),
+        );
+      }
+
       riskPersistenceQueue = riskPersistenceQueue.then(async () => {
         await riskStatePersistenceService.persist(
           simulation.id,
@@ -469,11 +482,113 @@ const handleShutdownSignal = (signal: "SIGINT" | "SIGTERM"): void => {
         );
       });
 
+      riskPersistenceQueue = riskPersistenceQueue.catch(
+        async (error: unknown) => {
+          if (!riskPersistenceFailed) {
+            riskPersistenceFailed = true;
+            isShuttingDown = true;
+
+            console.error(
+              "[CRITICAL] Risk-state persistence failed. Stopping simulation.",
+              error,
+            );
+
+            try {
+              // main() already owns the simulation advisory lock.
+              // Call the repository directly; do not acquire another lock.
+              const failedSimulation =
+                await simulationRepository.failSimulation(simulation.id);
+
+              if (!failedSimulation) {
+                console.error(
+                  "[CRITICAL] Could not mark simulation FAILED. " +
+                    "It may no longer have RUNNING status.",
+                );
+              } else {
+                console.error(
+                  `[CRITICAL] Simulation ${simulation.id} marked FAILED.`,
+                );
+              }
+            } catch (failureError) {
+              console.error(
+                "[CRITICAL] Failed to persist simulation FAILED status:",
+                failureError,
+              );
+            }
+
+            // Do not await shutdown here: this may run inside a tracked callback,
+            // and shutdown waits for all tracked callbacks to finish.
+            void shutdown("Risk-state persistence failure").catch(
+              (shutdownError: unknown) => {
+                console.error(
+                  "[CRITICAL] Shutdown failed:",
+                  shutdownError,
+                );
+                process.exitCode = 1;
+              },
+            );
+          }
+
+          throw error;
+        },
+      );
+
       return riskPersistenceQueue;
     };
 
     flushRiskPersistence = async () => {
       await riskPersistenceQueue;
+    };
+
+    const handleExecutionPersistenceFailure = async (
+      error: ExecutionPersistenceError,
+    ): Promise<void> => {
+      if (executionPersistenceFailed) {
+        return;
+      }
+
+      executionPersistenceFailed = true;
+      isShuttingDown = true;
+
+      console.error(
+        "[CRITICAL] Execution persistence failed. Stopping simulation.",
+        error.cause,
+      );
+
+      try {
+        // main() already owns the simulation advisory lock.
+        // Use the repository directly to avoid acquiring another lock.
+        const failedSimulation =
+          await simulationRepository.failSimulation(simulation.id);
+
+        if (!failedSimulation) {
+          console.error(
+            "[CRITICAL] Could not mark simulation FAILED. " +
+              "It may no longer have RUNNING status.",
+          );
+        } else {
+          console.error(
+            `[CRITICAL] Simulation ${simulation.id} marked FAILED.`,
+          );
+        }
+      } catch (failureError) {
+        console.error(
+          "[CRITICAL] Failed to persist simulation FAILED status:",
+          failureError,
+        );
+      }
+
+      // Do not await shutdown from inside a tracked callback.
+      // Shutdown itself waits for tracked callbacks to finish.
+      void shutdown("Execution persistence failure").catch(
+        (shutdownError: unknown) => {
+          console.error(
+            "[CRITICAL] Shutdown failed:",
+            shutdownError,
+          );
+          process.exitCode = 1;
+        },
+      );
     };
 
     await persistRiskState();
@@ -563,12 +678,22 @@ const handleShutdownSignal = (signal: "SIGINT" | "SIGTERM"): void => {
                     console.log("Risk status:", riskManager.getState());
                   }
                 } catch (error) {
+                  if (error instanceof ExecutionPersistenceError) {
+                    await handleExecutionPersistenceFailure(error);
+                    return;
+                  }
+
                   console.error("Trade processing failed:", error);
                 }
               }),
             );
           }
         } catch (error) {
+          if (error instanceof ExecutionPersistenceError) {
+            await handleExecutionPersistenceFailure(error);
+            return;
+          }
+
           console.error("Quote update failed:", error);
         }
       }),

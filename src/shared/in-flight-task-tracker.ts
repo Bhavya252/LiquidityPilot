@@ -7,7 +7,6 @@ export class InFlightTaskTracker {
 
         this.tasks.add(promise);
 
-        // Remove the task when it finishes, whether it succeeds or fails.
         void promise.then(
             () => this.tasks.delete(promise),
             () => this.tasks.delete(promise)
@@ -17,9 +16,21 @@ export class InFlightTaskTracker {
     }
 
     async waitForAll(): Promise<void> {
-        // Repeat in case a finishing task schedules another tracked task.
+        let waitCycle = 0;
+
         while (this.tasks.size > 0) {
+            waitCycle++;
+
+            console.log(
+                `[SHUTDOWN DEBUG] Waiting cycle ${waitCycle}; pending tasks: ${this.tasks.size}`
+            );
+
             await Promise.allSettled([...this.tasks]);
+
+            console.log(
+                `[SHUTDOWN DEBUG] Wait cycle ${waitCycle} finished; remaining tasks: ${this.tasks.size}`
+            );
         }
     }
 }
+

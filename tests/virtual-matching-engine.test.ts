@@ -156,4 +156,53 @@ describe("VirtualMatchingEngine", () => {
 
         expect(engine.matchTrade(order, trade)).toBeNull();
     });
+
+
+it("should keep filled quantity equal to the sum of repeated fractional fills", () => {
+    const order = createOrder("BUY", 99900, 0.00000002);
+
+    const firstTrade: MarketTrade = {
+        price: 99890,
+        quantity: 0.000000006,
+        aggressorSide: "SELL",
+        timestamp: Date.now()
+    };
+
+    const secondTrade: MarketTrade = {
+        price: 99890,
+        quantity: 0.000000006,
+        aggressorSide: "SELL",
+        timestamp: Date.now()
+    };
+
+    const firstFill = engine.matchTrade(order, firstTrade);
+    const secondFill = engine.matchTrade(order, secondTrade);
+
+    const totalFillQuantity =
+        (firstFill?.quantity ?? 0) +
+        (secondFill?.quantity ?? 0);
+
+    expect(order.filledQuantity).toBe(0.00000002);
+    expect(order.remainingQuantity).toBe(0);
+    expect(order.status).toBe("FILLED");
+    expect(totalFillQuantity).toBe(order.filledQuantity);
+});
+
+it("should never fill an order beyond its original quantity", () => {
+    const order = createOrder("BUY", 99900, 0.001);
+
+    const trade: MarketTrade = {
+        price: 99890,
+        quantity: 0.002,
+        aggressorSide: "SELL",
+        timestamp: Date.now()
+    };
+
+    const fill = engine.matchTrade(order, trade);
+
+    expect(fill?.quantity).toBe(0.001);
+    expect(order.filledQuantity).toBe(order.quantity);
+    expect(order.remainingQuantity).toBe(0);
+});
+
 });

@@ -5,11 +5,34 @@ import { withTransaction } from "../transaction.js";
 import { OrderRepository } from "../repositories/order.repository.js";
 import { FillRepository } from "../repositories/fill.repository.js";
 
+import type { PoolClient } from "pg";
+
+export class ExecutionPersistenceError extends Error {
+  readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    super("Execution persistence failed.");
+
+    this.name = "ExecutionPersistenceError";
+    this.cause = cause;
+  }
+}
+
 export class ExecutionPersistenceService {
   constructor(
     private readonly orderRepository = new OrderRepository(),
     private readonly fillRepository = new FillRepository(),
   ) {}
+
+  private async persistTransaction(
+  callback: (client: PoolClient) => Promise<void>,
+): Promise<void> {
+  try {
+    await withTransaction(callback);
+  } catch (error) {
+    throw new ExecutionPersistenceError(error);
+  }
+}
 
   async persistOrderChanges(
     simulationId: string,
@@ -20,7 +43,7 @@ export class ExecutionPersistenceService {
       return;
     }
 
-    await withTransaction(async (client) => {
+    await this.persistTransaction (async (client) => {
       // Update previously persisted orders that were cancelled.
       for (const order of [...cancelledOrders].sort((a, b) =>
   a.id.localeCompare(b.id)
@@ -49,7 +72,7 @@ export class ExecutionPersistenceService {
       return;
     }
 
-    await withTransaction(async (client) => {
+    await this.persistTransaction (async (client) => {
       // Persist updated order states.
       
       

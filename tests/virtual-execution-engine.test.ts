@@ -193,4 +193,67 @@ describe("VirtualExecutionEngine", () => {
 
         expect(executionEngine.getAllFills()).toHaveLength(1);
     });
+    it("should not commit order changes or fills when beforeCommit fails", async () => {
+    const order = orderManager.createOrder({
+        side: "BUY",
+        price: 99900,
+        quantity: 0.001
+    });
+
+    const trade: MarketTrade = {
+        price: 99890,
+        quantity: 0.001,
+        aggressorSide: "SELL",
+        timestamp: Date.now()
+    };
+
+    await expect(
+        executionEngine.processTrade(
+            trade,
+            async () => {
+                throw new Error("Database persistence failed.");
+            }
+        )
+    ).rejects.toThrow("Database persistence failed.");
+
+    const storedOrder = orderManager.getOrder(order.id);
+
+    expect(storedOrder?.status).toBe("OPEN");
+    expect(storedOrder?.filledQuantity).toBe(0);
+    expect(storedOrder?.remainingQuantity).toBe(0.001);
+
+    expect(executionEngine.getAllFills()).toHaveLength(0);
+});
+
+it("should commit order changes after beforeCommit succeeds", async () => {
+    const order = orderManager.createOrder({
+        side: "BUY",
+        price: 99900,
+        quantity: 0.001
+    });
+
+    const trade: MarketTrade = {
+        price: 99890,
+        quantity: 0.001,
+        aggressorSide: "SELL",
+        timestamp: Date.now()
+    };
+
+    let callbackCalled = false;
+
+    const fills = await executionEngine.processTrade(
+        trade,
+        async (newFills, updatedOrders) => {
+            callbackCalled = true;
+
+            expect(newFills).toHaveLength(1);
+            expect(updatedOrders).toHaveLength(1);
+        }
+    );
+
+    expect(callbackCalled).toBe(true);
+    expect(fills).toHaveLength(1);
+    expect(orderManager.getOrder(order.id)?.status).toBe("FILLED");
+    expect(executionEngine.getAllFills()).toHaveLength(1);
+});
 });
